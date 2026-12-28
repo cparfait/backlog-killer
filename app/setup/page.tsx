@@ -115,8 +115,8 @@ export default function SetupPage() {
 
         <form onSubmit={submit} className="space-y-3">
           <input
-            type="text"
-            inputMode="text"
+            type="password"
+            aria-label="Clé API Steam"
             autoComplete="off"
             spellCheck={false}
             value={key}

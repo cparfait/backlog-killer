@@ -1,7 +1,10 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Image from "next/image";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { GameThumb } from "@/app/_components/GameThumb";
 
 interface CostInfo {
   totalCents: number;
@@ -25,10 +28,27 @@ interface CommonGame {
   friendPlaytime: number;
 }
 
+interface FriendOnlyGame {
+  appid: number;
+  name: string;
+  friendPlaytime: number;
+  opencritic: number | null;
+  tier: string | null;
+}
+
+interface MeOnlyGame {
+  appid: number;
+  name: string;
+  myPlaytime: number;
+}
+
 interface CompareResult {
   me: Profile;
   friend: Profile;
   common: CommonGame[];
+  friendOnly: FriendOnlyGame[];
+  friendOnlyTotal: number;
+  meOnly: MeOnlyGame[];
 }
 
 interface Friend {
@@ -96,6 +116,7 @@ function CompareBar({ meVal, friendVal, meLabel, friendLabel, meColor, friendCol
 }
 
 export default function ComparePage() {
+  const router = useRouter();
   const [steamid, setSteamid] = useState("");
   const [result, setResult] = useState<CompareResult | null>(null);
   const [loading, setLoading] = useState(false);
@@ -111,6 +132,14 @@ export default function ComparePage() {
     fetch("/api/auth/friends")
       .then(async (r) => {
         const data = await r.json();
+        if (data.code === "setup_required") {
+          router.replace("/setup");
+          return;
+        }
+        if (r.status === 401) {
+          router.replace("/");
+          return;
+        }
         if (!r.ok) {
           setFriendsError(data.error || "Liste d'amis indisponible");
           return;
@@ -119,7 +148,7 @@ export default function ComparePage() {
       })
       .catch(() => setFriendsError("Liste d'amis indisponible"))
       .finally(() => setFriendsLoading(false));
-  }, []);
+  }, [router]);
 
   const filteredFriends = useMemo(() => {
     const q = friendSearch.trim().toLowerCase();
@@ -127,7 +156,9 @@ export default function ComparePage() {
     return friends.filter((f) => f.name.toLowerCase().includes(q));
   }, [friends, friendSearch]);
 
+  const compareSeq = useRef(0);
   const runCompare = async (id: string) => {
+    const seq = ++compareSeq.current;
     setLoading(true);
     setError(null);
     setResult(null);
@@ -137,14 +168,19 @@ export default function ComparePage() {
         `/api/library/compare?steamid=${encodeURIComponent(id)}`
       );
       const data = await res.json();
+      if (seq !== compareSeq.current) return;
       if (!res.ok) throw new Error(data.error || "Erreur");
       setResult(data);
     } catch (err) {
+      if (seq !== compareSeq.current) return;
       setError(err instanceof Error ? err.message : "Erreur inconnue");
     } finally {
-      setLoading(false);
+      if (seq === compareSeq.current) setLoading(false);
     }
   };
+
+  const hasScores =
+    result?.friendOnly.some((g) => g.opencritic != null) ?? false;
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -156,9 +192,9 @@ export default function ComparePage() {
 
       <nav className="sticky top-0 z-30 bg-[#0a0a0f]/70 backdrop-blur-2xl border-b border-white/[0.06]">
         <div className="max-w-7xl mx-auto px-5 lg:px-8 h-16 flex items-center gap-5">
-          <a href="/library" className="text-white/30 hover:text-white/70 transition-colors text-sm font-medium">
+          <Link href="/library" className="text-white/30 hover:text-white/70 transition-colors text-sm font-medium">
             ← Bibliothèque
-          </a>
+          </Link>
           <div className="h-5 w-px bg-white/[0.06]" />
           <h1 className="text-[15px] font-semibold tracking-tight text-white/80">Comparer avec un ami</h1>
         </div>
@@ -370,14 +406,7 @@ export default function ComparePage() {
                   key={g.appid}
                   className="flex items-center gap-4 bg-white/[0.02] hover:bg-white/[0.04] border border-white/[0.04] hover:border-white/[0.1] rounded-xl px-4 py-3 transition-colors"
                 >
-                  <img
-                    src={`https://cdn.cloudflare.steamstatic.com/steam/apps/${g.appid}/capsule_sm_120.jpg`}
-                    alt={g.name}
-                    className="w-20 h-10 object-cover rounded-md flex-shrink-0"
-                    onError={(e) => {
-                      (e.target as HTMLImageElement).style.display = "none";
-                    }}
-                  />
+                  <GameThumb appid={g.appid} name={g.name} className="w-20 h-10 object-cover rounded-md flex-shrink-0" />
                   <div className="flex-1 min-w-0">
                     <p className="text-white/70 text-sm font-medium truncate">{g.name}</p>
                   </div>
@@ -399,6 +428,95 @@ export default function ComparePage() {
                 <p className="text-white/20 text-center py-12">Aucun jeu en commun. Dommage !</p>
               )}
             </div>
+
+            {result.friendOnly.length > 0 && (
+              <section className="space-y-3 pt-4">
+                <div>
+                  <h3 className="text-lg font-semibold text-white/80">
+                    Ce que {result.friend.name} a et que toi non
+                  </h3>
+                  <p className="text-white/25 text-xs mt-0.5">
+                    Top {result.friendOnly.length} sur {result.friendOnlyTotal} —
+                    {hasScores
+                      ? "triés par note OpenCritic"
+                      : "triés par temps de jeu"}
+                  </p>
+                </div>
+                <div className="space-y-1.5">
+                  {result.friendOnly.map((g) => (
+                    <a
+                      key={g.appid}
+                      href={`https://store.steampowered.com/app/${g.appid}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center gap-4 bg-white/[0.02] hover:bg-white/[0.04] border border-white/[0.04] hover:border-white/[0.1] rounded-xl px-4 py-3 transition-colors"
+                    >
+                      <GameThumb appid={g.appid} name={g.name} className="w-20 h-10 object-cover rounded-md flex-shrink-0" />
+                      <div className="flex-1 min-w-0">
+                        <p className="text-white/70 text-sm font-medium truncate">
+                          {g.name}
+                        </p>
+                        <p className="text-white/25 text-[11px]">
+                          Joué {formatPlaytime(g.friendPlaytime)} par {result.friend.name}
+                        </p>
+                      </div>
+                      {hasScores && (
+                      <div className="text-right">
+                        <p className="text-white/20 text-[10px] uppercase tracking-wider">
+                          OpenCritic
+                        </p>
+                        <p
+                          className={`font-bold text-sm ${
+                            g.opencritic == null
+                              ? "text-white/30"
+                              : g.opencritic >= 85
+                              ? "text-emerald-400"
+                              : g.opencritic >= 70
+                              ? "text-amber-400"
+                              : "text-rose-400"
+                          }`}
+                        >
+                          {g.opencritic ?? "—"}
+                        </p>
+                      </div>
+                      )}
+                    </a>
+                  ))}
+                </div>
+              </section>
+            )}
+
+            {result.meOnly.length > 0 && (
+              <section className="space-y-3 pt-4">
+                <div>
+                  <h3 className="text-lg font-semibold text-white/80">
+                    Ce que toi tu as et pas {result.friend.name}
+                  </h3>
+                  <p className="text-white/25 text-xs mt-0.5">
+                    Top {result.meOnly.length} (idées de cadeau Steam ?)
+                  </p>
+                </div>
+                <div className="space-y-1.5">
+                  {result.meOnly.map((g) => (
+                    <Link
+                      key={g.appid}
+                      href={`/game/${g.appid}`}
+                      className="flex items-center gap-4 bg-white/[0.02] hover:bg-white/[0.04] border border-white/[0.04] hover:border-white/[0.1] rounded-xl px-4 py-3 transition-colors"
+                    >
+                      <GameThumb appid={g.appid} name={g.name} className="w-20 h-10 object-cover rounded-md flex-shrink-0" />
+                      <div className="flex-1 min-w-0">
+                        <p className="text-white/70 text-sm font-medium truncate">
+                          {g.name}
+                        </p>
+                        <p className="text-blue-400/70 text-[11px]">
+                          Joué {formatPlaytime(g.myPlaytime)}
+                        </p>
+                      </div>
+                    </Link>
+                  ))}
+                </div>
+              </section>
+            )}
           </>
         )}
       </div>

@@ -6,17 +6,12 @@
 // du login — on le rafraîchit à la volée et on persiste dans le cookie.
 
 import { NextResponse } from "next/server";
-import { getIronSession } from "iron-session";
-import { cookies } from "next/headers";
-import { SessionData, sessionOptions } from "@/lib/session";
+import { getSession } from "@/lib/api";
 import { getSteamProfile } from "@/lib/steam/steamApi";
 import { isSetupComplete } from "@/lib/localConfig";
 
 export async function GET() {
-  const session = await getIronSession<SessionData>(
-    await cookies(),
-    sessionOptions
-  );
+  const session = await getSession();
 
   if (!session.isLoggedIn || !session.steamid) {
     return NextResponse.json({ isLoggedIn: false });

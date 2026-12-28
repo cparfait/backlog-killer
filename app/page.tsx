@@ -1,11 +1,12 @@
 "use client";
 
 import { useState, useEffect, useMemo, useRef } from "react";
-import { useRouter } from "next/navigation";
+import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
 import Image from "next/image";
 import { HeaderSearch } from "@/app/_components/HeaderSearch";
-import { GameCard } from "@/app/_components/GameCard";
-import type { DrawnGame } from "@/app/_components/GameCard";
+import { GameCard, type DrawnGame } from "@/app/_components/GameCard";
+import { GameThumb } from "@/app/_components/GameThumb";
 
 interface Session {
   isLoggedIn: boolean;
@@ -36,7 +37,50 @@ interface LibraryData {
   total: number;
   totalPlaytimeHours: number;
   unplayedCount: number;
+  suggestions: SteamGame[]; // quelques jeux jamais lancés, au hasard
   games: SteamGame[];
+}
+
+interface PlayedGenre {
+  name: string;
+  hours: number;
+  ratio: number;
+}
+
+interface OwnedGenre {
+  name: string;
+  count: number;
+  ratio: number;
+}
+
+interface GenresData {
+  played: PlayedGenre[];
+  owned: OwnedGenre[];
+  sampleSizes: { played: number; owned: number; resolved: number };
+}
+
+interface HeatmapMonth {
+  year: number;
+  month: number;
+  label: string;
+  gameCount: number;
+  topGameAppid: number | null;
+  topGameName: string | null;
+}
+
+interface HeatmapData {
+  months: HeatmapMonth[];
+  recent2Weeks: { appid: number; name: string; minutes: number }[];
+}
+
+function pickSuggestions(games: SteamGame[], count: number): SteamGame[] {
+  const pool = [...games];
+  const picked: SteamGame[] = [];
+  while (picked.length < count && pool.length > 0) {
+    const index = Math.floor(Math.random() * pool.length);
+    picked.push(...pool.splice(index, 1));
+  }
+  return picked;
 }
 
 type StatKey = "all" | "unplayed" | "playtime" | "value";
@@ -51,6 +95,9 @@ export default function HomePage() {
   const [gameDrawerAppid, setGameDrawerAppid] = useState<number | null>(null);
   const [gameDrawerData, setGameDrawerData] = useState<DrawnGame | null>(null);
   const [gameDrawerLoading, setGameDrawerLoading] = useState(false);
+  const [genres, setGenres] = useState<GenresData | null>(null);
+  const [genresLoading, setGenresLoading] = useState(false);
+  const [heatmap, setHeatmap] = useState<HeatmapData | null>(null);
   const router = useRouter();
 
   useEffect(() => {
@@ -65,14 +112,14 @@ export default function HomePage() {
           .then((r) => r.json())
           .then((sessionData) => {
             setSession(sessionData);
-            setLoading(false);
             if (sessionData.isLoggedIn) {
               setCostLoading(true);
               fetch("/api/library/cost")
                 .then((r) => (r.ok ? r.json() : null))
                 .then((c) => {
-                  if (c && !c.error) setCost(c);
+                  if (c) setCost(c);
                 })
+                .catch(() => {})
                 .finally(() => setCostLoading(false));
 
               fetch("/api/library")
@@ -85,17 +132,37 @@ export default function HomePage() {
                   );
                   const unplayed = data.games.filter(
                     (g: SteamGame) => g.playtime_forever === 0
-                  ).length;
+                  );
                   setLib({
                     total: data.total,
                     totalPlaytimeHours: Math.round(totalMinutes / 60),
-                    unplayedCount: unplayed,
+                    unplayedCount: unplayed.length,
+                    suggestions: pickSuggestions(unplayed, 6),
                     games: data.games,
                   });
-                });
+                })
+                .catch(() => {});
+
+              fetch("/api/library/heatmap")
+                .then((r) => (r.ok ? r.json() : null))
+                .then((data: HeatmapData | null) => {
+                  if (data) setHeatmap(data);
+                })
+                .catch(() => {});
+
+              setGenresLoading(true);
+              fetch("/api/library/genres")
+                .then((r) => (r.ok ? r.json() : null))
+                .then((data: GenresData | null) => {
+                  if (data) setGenres(data);
+                })
+                .catch(() => {})
+                .finally(() => setGenresLoading(false));
             }
           });
-      });
+      })
+      .catch(() => setSession({ isLoggedIn: false }))
+      .finally(() => setLoading(false));
   }, [router]);
 
   useEffect(() => {
@@ -107,16 +174,22 @@ export default function HomePage() {
     return () => window.removeEventListener("keydown", onKey);
   }, [activeStat]);
 
+  const gameSeq = useRef(0);
   const openGame = (appid: number) => {
+    const seq = ++gameSeq.current;
     setGameDrawerAppid(appid);
     setGameDrawerLoading(true);
     setGameDrawerData(null);
     fetch(`/api/library/game/${appid}`)
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
-        if (data && !data.error) setGameDrawerData(data);
+        // Une réponse lente ne doit pas remplacer un jeu ouvert depuis.
+        if (seq === gameSeq.current && data) setGameDrawerData(data);
       })
-      .finally(() => setGameDrawerLoading(false));
+      .catch(() => {})
+      .finally(() => {
+        if (seq === gameSeq.current) setGameDrawerLoading(false);
+      });
   };
 
   if (loading) {
@@ -134,20 +207,22 @@ export default function HomePage() {
     return <LandingPage />;
   }
 
-  const unplayedPercent = lib ? Math.round((lib.unplayedCount / lib.total) * 100) : 0;
+  const unplayedPercent = lib?.total
+    ? Math.round((lib.unplayedCount / lib.total) * 100)
+    : 0;
 
   return (
     <main className="min-h-screen bg-[#0a0a0f] text-white">
       <nav className="sticky top-0 z-30 bg-[#0a0a0f]/70 backdrop-blur-2xl border-b border-white/[0.06]">
         <div className="max-w-7xl mx-auto px-5 lg:px-8 h-16 flex items-center gap-5">
-          <a href="/" className="flex items-center gap-2.5 group">
+          <Link href="/" className="flex items-center gap-2.5 group">
             <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-blue-500 to-violet-600 flex items-center justify-center text-sm font-bold shadow-lg shadow-blue-500/20">
               BK
             </div>
             <span className="text-[15px] font-semibold tracking-tight text-white/90 hidden sm:inline">
               Backlog Killer
             </span>
-          </a>
+          </Link>
 
           {lib && lib.games.length > 0 && (
             <div className="ml-2 hidden md:block flex-1 max-w-sm">
@@ -168,12 +243,14 @@ export default function HomePage() {
                 <span className="text-sm text-white/60 hidden sm:inline">{session.name}</span>
               </div>
             )}
-            <a
-              href="/api/auth/logout"
-              className="text-xs text-white/30 hover:text-white/70 transition-colors uppercase tracking-wider"
-            >
-              Logout
-            </a>
+            <form action="/api/auth/logout" method="post">
+              <button
+                type="submit"
+                className="text-xs text-white/30 hover:text-white/70 transition-colors uppercase tracking-wider"
+              >
+                Déconnexion
+              </button>
+            </form>
           </div>
         </div>
       </nav>
@@ -268,7 +345,16 @@ export default function HomePage() {
           </div>
         </section>
 
-        {lib && lib.games.length > 0 && (
+        {heatmap && heatmap.months.some((m) => m.gameCount > 0) && (
+          <ActivityHeatmap data={heatmap} onSelectGame={openGame} />
+        )}
+
+        <GenresPanel
+          data={genres}
+          loading={genresLoading}
+        />
+
+        {lib && lib.suggestions.length > 0 && (
           <section className="space-y-4">
             <div className="flex items-center justify-between">
               <h2 className="text-lg font-semibold text-white/80">Jeux jamais touchés</h2>
@@ -282,22 +368,13 @@ export default function HomePage() {
               )}
             </div>
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3">
-              {lib.games
-                .filter((g) => g.playtime_forever === 0)
-                .sort(() => 0.5 - Math.random())
-                .slice(0, 6)
-                .map((g) => (
+              {lib.suggestions.map((g) => (
                   <button
                     key={g.appid}
                     onClick={() => openGame(g.appid)}
                     className="group relative rounded-xl overflow-hidden bg-white/[0.03] border border-white/[0.05] hover:border-white/[0.12] transition-all duration-200 text-left"
                   >
-                    <img
-                      src={`https://cdn.cloudflare.steamstatic.com/steam/apps/${g.appid}/header.jpg`}
-                      alt={g.name}
-                      className="w-full aspect-[460/215] object-cover"
-                      loading="lazy"
-                    />
+                    <GameThumb appid={g.appid} name={g.name} variant="header" className="w-full aspect-[460/215] object-cover" />
                     <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent" />
                     <div className="absolute bottom-0 left-0 right-0 p-3">
                       <p className="text-xs font-medium truncate text-white/90">{g.name}</p>
@@ -328,6 +405,179 @@ export default function HomePage() {
         }}
       />
     </main>
+  );
+}
+
+function ActivityHeatmap({
+  data,
+  onSelectGame,
+}: {
+  data: HeatmapData;
+  onSelectGame: (appid: number) => void;
+}) {
+  const max = Math.max(...data.months.map((m) => m.gameCount), 1);
+  return (
+    <section className="space-y-4">
+      <div className="flex items-center justify-between flex-wrap gap-2">
+        <div>
+          <h2 className="text-lg font-semibold text-white/80">
+            Activité sur 12 mois
+          </h2>
+          <p className="text-white/25 text-xs mt-0.5">
+            Nombre de jeux dont la dernière session tombe ce mois-là
+          </p>
+        </div>
+        {data.recent2Weeks.length > 0 && (
+          <p className="text-white/30 text-xs">
+            🔥 {data.recent2Weeks.length} jeu
+            {data.recent2Weeks.length > 1 ? "x récents" : " récent"}
+          </p>
+        )}
+      </div>
+      <div className="bg-white/[0.02] border border-white/[0.06] rounded-2xl p-5">
+        <div className="grid grid-cols-12 gap-1.5">
+          {data.months.map((m) => {
+            const intensity = m.gameCount / max;
+            const bg =
+              m.gameCount === 0
+                ? "bg-white/[0.04]"
+                : intensity > 0.66
+                ? "bg-emerald-500/80"
+                : intensity > 0.33
+                ? "bg-emerald-500/50"
+                : "bg-emerald-500/25";
+            const title = m.topGameName
+              ? `${m.label} ${m.year} · ${m.gameCount} jeux · top: ${m.topGameName}`
+              : `${m.label} ${m.year} · aucune session`;
+            return (
+              <button
+                key={`${m.year}-${m.month}`}
+                disabled={!m.topGameAppid}
+                onClick={() =>
+                  m.topGameAppid && onSelectGame(m.topGameAppid)
+                }
+                title={title}
+                className={`group relative aspect-square rounded-md border border-white/[0.04] ${bg} hover:ring-2 hover:ring-emerald-400/40 transition-all disabled:cursor-default`}
+              >
+                <span className="absolute inset-x-0 bottom-1 text-[9px] text-white/40 uppercase tracking-wider truncate px-1">
+                  {m.label}
+                </span>
+                {m.gameCount > 0 && (
+                  <span className="absolute top-1.5 left-1.5 text-[10px] font-semibold text-white/80">
+                    {m.gameCount}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+        {data.recent2Weeks.length > 0 && (
+          <div className="mt-5 pt-4 border-t border-white/[0.04]">
+            <p className="text-xs text-white/30 uppercase tracking-wider mb-2">
+              Dernières 2 semaines
+            </p>
+            <div className="flex flex-wrap gap-2">
+              {data.recent2Weeks.map((g) => (
+                <button
+                  key={g.appid}
+                  onClick={() => onSelectGame(g.appid)}
+                  className="bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.06] hover:border-white/[0.12] text-white/70 text-xs px-3 py-1.5 rounded-full transition-all"
+                >
+                  {g.name}
+                  <span className="text-white/30 ml-2">
+                    {Math.round(g.minutes / 60) || "<1"}h
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function GenresPanel({
+  data,
+  loading,
+}: {
+  data: GenresData | null;
+  loading: boolean;
+}) {
+  if (loading && !data) {
+    return (
+      <section className="bg-white/[0.02] border border-white/[0.06] rounded-2xl p-6">
+        <h2 className="text-lg font-semibold text-white/80 mb-1">
+          Top genres
+        </h2>
+        <p className="text-white/25 text-sm">
+          Analyse en cours… (échantillonnage des fiches Steam)
+        </p>
+      </section>
+    );
+  }
+  if (!data || (data.played.length === 0 && data.owned.length === 0)) return null;
+
+  const ownedMap = new Map(data.owned.map((g) => [g.name, g.ratio]));
+
+  return (
+    <section className="space-y-4">
+      <div className="flex items-end justify-between flex-wrap gap-2">
+        <div>
+          <h2 className="text-lg font-semibold text-white/80">
+            Top genres : possédés vs joués
+          </h2>
+          <p className="text-white/25 text-xs mt-0.5">
+            Là où la barre orange dépasse la bleue, t&apos;achètes plus que tu joues.
+          </p>
+        </div>
+        <p className="text-white/20 text-[11px]">
+          Échantillon : {data.sampleSizes.resolved} fiches résolues
+        </p>
+      </div>
+
+      <div className="bg-white/[0.02] border border-white/[0.06] rounded-2xl p-5 space-y-3">
+        {data.played.slice(0, 7).map((g) => {
+          const ownedRatio = ownedMap.get(g.name) ?? 0;
+          const playedRatio = g.ratio;
+          const max = Math.max(playedRatio, ownedRatio, 0.01);
+          return (
+            <div key={g.name} className="space-y-1">
+              <div className="flex items-baseline justify-between gap-3">
+                <p className="text-white/70 text-sm font-medium">{g.name}</p>
+                <p className="text-white/30 text-[11px] tabular-nums">
+                  joué {g.hours}h
+                </p>
+              </div>
+              <div className="space-y-1">
+                <div className="h-2 bg-white/[0.03] rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-gradient-to-r from-blue-500 to-violet-500 transition-all duration-700"
+                    style={{ width: `${(playedRatio / max) * 100}%` }}
+                  />
+                </div>
+                <div className="h-2 bg-white/[0.03] rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-gradient-to-r from-amber-500 to-amber-400 transition-all duration-700"
+                    style={{ width: `${(ownedRatio / max) * 100}%` }}
+                  />
+                </div>
+              </div>
+            </div>
+          );
+        })}
+        <div className="flex gap-4 pt-2 text-[11px] text-white/40">
+          <span className="flex items-center gap-1.5">
+            <span className="w-3 h-2 bg-gradient-to-r from-blue-500 to-violet-500 rounded-full" />
+            Temps joué
+          </span>
+          <span className="flex items-center gap-1.5">
+            <span className="w-3 h-2 bg-gradient-to-r from-amber-500 to-amber-400 rounded-full" />
+            Possédés
+          </span>
+        </div>
+      </div>
+    </section>
   );
 }
 
@@ -402,6 +652,7 @@ function StatCard({
 }
 
 function LandingPage() {
+  const loginFailed = useSearchParams().get("error") === "auth";
   return (
     <main className="min-h-screen bg-[#0a0a0f] text-white relative overflow-hidden flex flex-col">
       <div className="absolute inset-0 pointer-events-none">
@@ -446,6 +697,15 @@ function LandingPage() {
             Filtres intelligents, fiches enrichies, lancement en un clic.
           </p>
 
+          {loginFailed && (
+            <p
+              role="alert"
+              className="text-rose-300 text-sm bg-rose-950/30 border border-rose-900/50 rounded-xl px-4 py-3"
+            >
+              La connexion Steam a échoué ou a expiré. Réessaie.
+            </p>
+          )}
+
           <a
             href="/api/auth/login"
             className="group inline-flex items-center gap-3 bg-gradient-to-r from-blue-600 to-violet-600 hover:from-blue-500 hover:to-violet-500 text-white font-semibold text-lg px-8 py-4 rounded-2xl transition-all duration-300 shadow-2xl shadow-blue-900/40 hover:shadow-blue-800/50 hover:scale-[1.02] active:scale-[0.99]"
@@ -485,10 +745,10 @@ function StatDrawer({
   cost: CostData | null;
   onSelectGame: (appid: number) => void;
 }) {
-  const [search, setSearch] = useState("");
-  useEffect(() => {
-    if (stat) setSearch("");
-  }, [stat]);
+  // La recherche est liée à la statistique affichée : en ouvrir une autre
+  // repart d'un champ vide.
+  const [searchState, setSearchState] = useState({ stat, text: "" });
+  const search = searchState.stat === stat ? searchState.text : "";
 
   const items = useMemo(() => {
     if (!stat) return [];
@@ -540,6 +800,7 @@ function StatDrawer({
           open ? "translate-x-0" : "translate-x-full"
         }`}
         role="dialog"
+        inert={!open}
         aria-label={meta?.title}
       >
         <div className="flex items-center justify-between px-6 py-5 border-b border-white/[0.04] flex-shrink-0">
@@ -572,7 +833,7 @@ function StatDrawer({
             type="text"
             placeholder="Filtrer..."
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={(e) => setSearchState({ stat, text: e.target.value })}
             className="w-full bg-white/[0.04] border border-white/[0.06] text-white placeholder-white/20 rounded-xl px-4 py-2.5 text-sm outline-none focus:border-blue-500/40 focus:bg-white/[0.06] transition-colors"
           />
         </div>
@@ -584,14 +845,7 @@ function StatDrawer({
               onClick={() => onSelectGame(g.appid)}
               className="w-full flex items-center gap-3 bg-white/[0.02] hover:bg-white/[0.05] border border-white/[0.04] hover:border-white/[0.1] rounded-xl px-3 py-2.5 transition-all duration-150 group text-left"
             >
-              <img
-                src={`https://cdn.cloudflare.steamstatic.com/steam/apps/${g.appid}/capsule_sm_120.jpg`}
-                alt={g.name}
-                className="w-14 h-7 object-cover rounded-md flex-shrink-0"
-                onError={(e) => {
-                  (e.target as HTMLImageElement).style.display = "none";
-                }}
-              />
+              <GameThumb appid={g.appid} name={g.name} className="w-14 h-7 object-cover rounded-md flex-shrink-0" />
               <div className="flex-1 min-w-0">
                 <p className="text-sm font-medium truncate text-white/70 group-hover:text-white/95">
                   {g.name}
@@ -679,6 +933,7 @@ function GameDetailDrawer({
           open ? "translate-x-0" : "translate-x-full"
         }`}
         role="dialog"
+        inert={!open}
         aria-label="Fiche jeu"
       >
         <div className="flex items-center justify-between px-6 py-4 border-b border-white/[0.04] flex-shrink-0">

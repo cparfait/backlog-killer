@@ -4,30 +4,45 @@
 // On vérifie l'assertion auprès de Steam, on récupère le profil,
 // puis on crée une session cookie chiffrée.
 
-import { NextRequest, NextResponse } from "next/server";
-import { getIronSession } from "iron-session";
-import { cookies } from "next/headers";
-import { SessionData, sessionOptions } from "@/lib/session";
-import { verifySteamAssertion } from "@/lib/steam/steamProvider";
+import { NextResponse, type NextRequest } from "next/server";
+import { getSession } from "@/lib/api";
+import { appUrl } from "@/lib/appUrl";
+import {
+  LOGIN_STATE_COOKIE,
+  verifySteamAssertion,
+} from "@/lib/steam/steamProvider";
 import { getSteamApiKey } from "@/lib/localConfig";
 import { getSteamProfile } from "@/lib/steam/steamApi";
+
+// Redirige en supprimant le state : il ne sert qu'une fois.
+function finish(path: string) {
+  const response = NextResponse.redirect(appUrl(path));
+  response.cookies.set(LOGIN_STATE_COOKIE, "", {
+    path: "/api/auth",
+    maxAge: 0,
+  });
+  return response;
+}
 
 export async function GET(request: NextRequest) {
   let steamId: string | null;
   try {
-    steamId = await verifySteamAssertion(request.nextUrl.searchParams);
+    steamId = await verifySteamAssertion(
+      request.nextUrl.searchParams,
+      request.cookies.get(LOGIN_STATE_COOKIE)?.value
+    );
   } catch (e) {
     console.error("[steam-auth] verification error:", e);
-    return NextResponse.redirect(new URL("/?error=auth", request.url));
+    return finish("/?error=auth");
   }
 
   if (!steamId) {
-    return NextResponse.redirect(new URL("/?error=auth", request.url));
+    return finish("/?error=auth");
   }
 
   // Si la clé API n'est pas configurée, on envoie au setup
   if (!getSteamApiKey()) {
-    return NextResponse.redirect(new URL("/setup", request.url));
+    return finish("/setup");
   }
 
   let profile = null;
@@ -45,10 +60,7 @@ export async function GET(request: NextRequest) {
     );
   }
 
-  const session = await getIronSession<SessionData>(
-    await cookies(),
-    sessionOptions
-  );
+  const session = await getSession();
   session.steamid = steamId;
   session.name = profile?.personaname || "";
   session.avatar = profile?.avatarfull || "";
@@ -56,5 +68,5 @@ export async function GET(request: NextRequest) {
   session.isLoggedIn = true;
   await session.save();
 
-  return NextResponse.redirect(new URL("/onboarding", request.url));
+  return finish("/onboarding");
 }

@@ -32,7 +32,7 @@ export default function OnboardingPage() {
       }
       setSession(sessionData);
       setLoading(false);
-    })();
+    })().catch(() => router.replace("/"));
   }, [router]);
 
   if (loading) {

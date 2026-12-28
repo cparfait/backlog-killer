@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef, useMemo } from "react";
+import { GameThumb } from "./GameThumb";
 
 interface SearchableGame {
   appid: number;
@@ -44,11 +45,6 @@ export function HeaderSearch({
     document.addEventListener("mousedown", handler);
     return () => document.removeEventListener("mousedown", handler);
   }, []);
-
-  // Reset highlight quand les résultats changent
-  useEffect(() => {
-    setHighlight(0);
-  }, [results.length]);
 
   // Raccourci clavier "/" pour focus la recherche
   useEffect(() => {
@@ -100,6 +96,7 @@ export function HeaderSearch({
         value={query}
         onChange={(e) => {
           setQuery(e.target.value);
+          setHighlight(0);
           setOpen(true);
         }}
         onFocus={() => setOpen(true)}
@@ -130,14 +127,7 @@ export function HeaderSearch({
                         : "hover:bg-zinc-800/60"
                     }`}
                   >
-                    <img
-                      src={`https://cdn.cloudflare.steamstatic.com/steam/apps/${g.appid}/capsule_sm_120.jpg`}
-                      alt={g.name}
-                      className="w-12 h-6 object-cover rounded flex-shrink-0"
-                      onError={(e) => {
-                        (e.target as HTMLImageElement).style.display = "none";
-                      }}
-                    />
+                    <GameThumb appid={g.appid} name={g.name} className="w-12 h-6 object-cover rounded flex-shrink-0" />
                     <div className="flex-1 min-w-0">
                       <p className="text-sm font-medium truncate text-white">
                         {g.name}

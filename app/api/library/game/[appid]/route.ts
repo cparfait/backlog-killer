@@ -5,92 +5,43 @@
 // bibliothèque de l'utilisateur connecté.
 
 import { NextResponse } from "next/server";
-import { getIronSession } from "iron-session";
-import { cookies } from "next/headers";
-import { SessionData, sessionOptions } from "@/lib/session";
-import {
-  getOwnedGames,
-  getGameDetails,
-} from "@/lib/steam/steamApi";
-import { getHowLongToBeat } from "@/lib/enrichment/howlongtobeat";
-import { getOpenCriticScore } from "@/lib/enrichment/opencritic";
-import { isSetupComplete } from "@/lib/localConfig";
+import { apiError, loadLibrary, parseAppid, requireUser } from "@/lib/api";
+import { getGameDetails, getPlayerAchievements } from "@/lib/steam/steamApi";
+import { enrichGame } from "@/lib/steam/drawGame";
 
 export async function GET(
   _request: Request,
   { params }: { params: Promise<{ appid: string }> }
 ) {
-  if (!isSetupComplete()) {
-    return NextResponse.json(
-      { error: "Setup requis", code: "setup_required" },
-      { status: 503 }
-    );
-  }
+  const user = await requireUser("game", 60);
+  if (!user.ok) return user.response;
 
-  const session = await getIronSession<SessionData>(
-    await cookies(),
-    sessionOptions
-  );
-  if (!session.isLoggedIn || !session.steamid) {
-    return NextResponse.json({ error: "Non connecté" }, { status: 401 });
-  }
+  const appid = parseAppid((await params).appid);
+  if (appid === null) return apiError(400, "appid invalide");
 
-  const { appid: appidStr } = await params;
-  const appid = Number(appidStr);
-  if (!Number.isInteger(appid) || appid <= 0) {
-    return NextResponse.json({ error: "appid invalide" }, { status: 400 });
-  }
+  const library = await loadLibrary(user.steamid, "game");
+  if (!library.ok) return library.response;
 
-  let games;
-  try {
-    games = await getOwnedGames(session.steamid);
-  } catch (error) {
-    console.error("[game] getOwnedGames failed:", error);
-    return NextResponse.json(
-      { error: "Bibliothèque inaccessible", code: "library_inaccessible" },
-      { status: 502 }
-    );
-  }
-
-  const owned = games.find((g) => g.appid === appid);
-  if (!owned) {
-    return NextResponse.json(
-      { error: "Jeu non trouvé dans ta bibliothèque" },
-      { status: 404 }
-    );
-  }
+  const owned = library.games.find((g) => g.appid === appid);
+  if (!owned) return apiError(404, "Jeu non trouvé dans ta bibliothèque");
 
   let details;
   try {
     details = await getGameDetails(appid, owned.playtime_forever);
   } catch (error) {
     console.error("[game] getGameDetails failed:", error);
-    return NextResponse.json(
-      { error: "Détails introuvables sur le Steam Store" },
-      { status: 502 }
-    );
+    return apiError(502, "Détails introuvables sur le Steam Store");
   }
 
-  const [hltbResult, opencriticResult] = await Promise.allSettled([
-    getHowLongToBeat(details.name),
-    getOpenCriticScore(details.name),
+  const [drawn, achievements] = await Promise.all([
+    enrichGame(details),
+    getPlayerAchievements(user.steamid, appid).catch(() => null),
   ]);
 
-  const hltb =
-    hltbResult.status === "fulfilled"
-      ? hltbResult.value
-      : { mainStory: null, mainExtra: null, completionist: null };
-
-  const opencritic =
-    opencriticResult.status === "fulfilled"
-      ? opencriticResult.value
-      : { score: null, tier: null, reviewCount: null };
-
   return NextResponse.json({
-    game: details,
-    hltb,
-    opencritic,
-    totalGames: games.length,
-    poolSize: games.length,
+    ...drawn,
+    achievements,
+    totalGames: library.games.length,
+    poolSize: library.games.length,
   });
 }

@@ -2,7 +2,9 @@
 // Client de l'API Web Steam (côté serveur uniquement — la clé API ne
 // doit JAMAIS être exposée au navigateur).
 
-import { getSteamApiKey } from "../localConfig";
+import { getSteamApiKey } from "../localConfig.ts";
+import { memoize, TTL } from "../cache.ts";
+import { fetchWithTimeout, mapWithConcurrency } from "../http.ts";
 
 const STEAM_API_BASE = "https://api.steampowered.com";
 const STEAM_STORE_BASE = "https://store.steampowered.com/api";
@@ -11,8 +13,24 @@ export interface SteamGame {
   appid: number;
   name: string;
   playtime_forever: number;
+  playtime_2weeks?: number;
+  rtime_last_played?: number; // Unix timestamp, 0 si jamais lancé
   img_icon_url: string;
   has_community_visible_stats: boolean;
+}
+
+export interface RecentGame {
+  appid: number;
+  name: string;
+  playtime_2weeks: number;
+  playtime_forever: number;
+}
+
+export interface PlayerAchievements {
+  total: number;
+  unlocked: number;
+  percent: number;          // 0..100
+  unlockedAt: number[];     // timestamps d'unlock (pour mini-heatmap)
 }
 
 export interface PriceOverview {
@@ -25,8 +43,8 @@ export interface PriceOverview {
 }
 
 export interface GameMovie {
-  mp4: string | null;
-  webm: string | null;
+  // Steam ne sert plus de MP4/WebM, uniquement du streaming HLS/DASH.
+  hls: string;
   thumbnail: string;
 }
 
@@ -100,7 +118,9 @@ export interface Friend {
 
 // Récupère la liste d'amis du joueur, enrichie avec les noms et
 // avatars (via GetPlayerSummaries en batchs de 100).
-// Throw si Steam refuse l'accès (liste d'amis privée).
+// Throw FriendsPrivateError si Steam refuse l'accès.
+export class FriendsPrivateError extends Error {}
+
 export async function getFriends(steamId: string): Promise<Friend[]> {
   assertValidSteamId(steamId);
   const apiKey = getApiKey();
@@ -109,9 +129,9 @@ export async function getFriends(steamId: string): Promise<Friend[]> {
     apiKey
   )}&steamid=${steamId}&relationship=friend`;
 
-  const friendsRes = await fetch(friendsUrl, { cache: "no-store" });
+  const friendsRes = await fetchWithTimeout(friendsUrl, { cache: "no-store" });
   if (friendsRes.status === 401) {
-    throw new Error("Ta liste d'amis Steam est privée");
+    throw new FriendsPrivateError();
   }
   if (!friendsRes.ok) {
     throw new Error(`Steam API ${friendsRes.status}`);
@@ -132,7 +152,7 @@ export async function getFriends(steamId: string): Promise<Friend[]> {
   for (let i = 0; i < rawFriends.length; i += 100) {
     const batch = rawFriends.slice(i, i + 100);
     const ids = batch.map((f) => f.steamid).join(",");
-    const profilesRes = await fetch(
+    const profilesRes = await fetchWithTimeout(
       `${STEAM_API_BASE}/ISteamUser/GetPlayerSummaries/v0002/?key=${encodeURIComponent(
         apiKey
       )}&steamids=${ids}`,
@@ -176,7 +196,7 @@ export async function getSteamProfile(
     apiKey
   )}&steamids=${steamId}`;
 
-  const res = await fetch(url, { cache: "no-store" });
+  const res = await fetchWithTimeout(url, { cache: "no-store" });
   if (!res.ok) return null;
 
   const data = await res.json();
@@ -198,14 +218,28 @@ function assertValidSteamId(steamId: string) {
   }
 }
 
+// La page d'accueil demande la bibliothèque via quatre routes en parallèle :
+// un cache court évite quatre appels identiques. Mémoire uniquement, pour
+// ne pas écrire la bibliothèque des joueurs sur le disque.
 export async function getOwnedGames(steamId: string): Promise<SteamGame[]> {
   assertValidSteamId(steamId);
+  return memoize(
+    "ownedGames",
+    steamId,
+    TTL.twoMinutes,
+    () => fetchOwnedGames(steamId),
+    { persist: false }
+  );
+}
+
+async function fetchOwnedGames(steamId: string): Promise<SteamGame[]> {
   const apiKey = getApiKey();
+  // include_extended_appinfo=true expose rtime_last_played et playtime_2weeks
   const url = `${STEAM_API_BASE}/IPlayerService/GetOwnedGames/v0001/?key=${encodeURIComponent(
     apiKey
-  )}&steamid=${steamId}&include_appinfo=true&include_played_free_games=true&format=json`;
+  )}&steamid=${steamId}&include_appinfo=true&include_extended_appinfo=true&include_played_free_games=true&format=json`;
 
-  const res = await fetch(url, { cache: "no-store" });
+  const res = await fetchWithTimeout(url, { cache: "no-store" });
 
   if (!res.ok) {
     throw new Error(`Steam API ${res.status}`);
@@ -218,6 +252,65 @@ export async function getOwnedGames(steamId: string): Promise<SteamGame[]> {
   return data.response.games as SteamGame[];
 }
 
+// Liste des jeux joués dans les 2 dernières semaines (Steam ne donne
+// pas mieux sans scraper le profil) — utilisé pour la heatmap récente.
+export async function getRecentlyPlayedGames(
+  steamId: string
+): Promise<RecentGame[]> {
+  assertValidSteamId(steamId);
+  const apiKey = getApiKey();
+  const url = `${STEAM_API_BASE}/IPlayerService/GetRecentlyPlayedGames/v0001/?key=${encodeURIComponent(
+    apiKey
+  )}&steamid=${steamId}&format=json`;
+
+  const res = await fetchWithTimeout(url, { cache: "no-store" });
+  if (!res.ok) return [];
+
+  const data = await res.json();
+  return (data?.response?.games ?? []) as RecentGame[];
+}
+
+// Récupère le pourcentage de succès du joueur pour un jeu donné. Renvoie
+// null si le profil est privé, ou si le jeu n'a pas de succès.
+export async function getPlayerAchievements(
+  steamId: string,
+  appid: number
+): Promise<PlayerAchievements | null> {
+  assertValidSteamId(steamId);
+  if (!Number.isInteger(appid) || appid <= 0) return null;
+  const apiKey = getApiKey();
+
+  return memoize(
+    "achievements",
+    `${steamId}:${appid}`,
+    (value) => (value ? TTL.sixHours : TTL.oneHour),
+    async () => {
+      const url = `${STEAM_API_BASE}/ISteamUserStats/GetPlayerAchievements/v0001/?appid=${appid}&key=${encodeURIComponent(
+        apiKey
+      )}&steamid=${steamId}`;
+      const res = await fetchWithTimeout(url, { cache: "no-store" });
+      if (!res.ok) return null;
+      const data = await res.json();
+      const achievements = data?.playerstats?.achievements;
+      if (!Array.isArray(achievements) || achievements.length === 0) {
+        return null;
+      }
+      const unlocked = achievements.filter(
+        (a: { achieved?: number }) => a.achieved === 1
+      );
+      const unlockedAt = unlocked
+        .map((a: { unlocktime?: number }) => a.unlocktime ?? 0)
+        .filter((t: number) => t > 0);
+      return {
+        total: achievements.length,
+        unlocked: unlocked.length,
+        percent: Math.round((unlocked.length / achievements.length) * 100),
+        unlockedAt,
+      };
+    }
+  );
+}
+
 export function pickRandomGame(games: SteamGame[]): SteamGame {
   if (games.length === 0) throw new Error("Bibliothèque vide");
   // crypto.getRandomValues pour un tirage uniforme et imprévisible
@@ -227,54 +320,118 @@ export function pickRandomGame(games: SteamGame[]): SteamGame {
   return games[index];
 }
 
+// N'accepte que les médias du CDN Steam, en https (l'API en sert parfois
+// en http, bloqué par le navigateur).
+export function steamCdnUrl(raw: string | undefined): string | null {
+  if (!raw) return null;
+  try {
+    const url = new URL(raw);
+    if (!url.hostname.endsWith(".steamstatic.com")) return null;
+    url.protocol = "https:";
+    return url.href;
+  } catch {
+    return null;
+  }
+}
+
+// Variante mise en cache (sans le playtimeForever, qui change). On
+// stocke uniquement les données issues du Store, le playtime étant
+// injecté à la sortie.
+async function fetchGameDetailsRaw(
+  appid: number
+): Promise<Omit<GameDetails, "playtimeForever">> {
+  if (!Number.isInteger(appid) || appid <= 0) {
+    throw new Error("appid invalide");
+  }
+  return memoize(
+    "gameDetails",
+    String(appid),
+    TTL.oneWeek,
+    async () => {
+      const url = `${STEAM_STORE_BASE}/appdetails?appids=${appid}&l=french&cc=fr`;
+      const res = await fetchWithTimeout(url, { cache: "no-store" });
+      if (!res.ok) throw new Error(`Steam Store ${res.status}`);
+
+      const data = await res.json();
+      const entry = data?.[appid.toString()];
+      if (!entry?.success || !entry.data) {
+        throw new Error(`Détails introuvables pour appid ${appid}`);
+      }
+      const game = entry.data;
+
+      return {
+        appid,
+        name: game.name,
+        // Les jeux récents ont une URL de jaquette imprévisible (hash) :
+        // on prend celle de l'API, l'ancienne forme en secours.
+        headerImage:
+          steamCdnUrl(game.header_image) ??
+          `https://cdn.cloudflare.steamstatic.com/steam/apps/${appid}/header.jpg`,
+        description: game.short_description || "Aucune description disponible.",
+        genres: (game.genres || []).map(
+          (g: { description: string }) => g.description
+        ),
+        // Steam renvoie parfois deux fois la même catégorie.
+        tags: [
+          ...new Set<string>(
+            (game.categories || []).map(
+              (c: { description: string }) => c.description
+            )
+          ),
+        ].slice(0, 5),
+        metacriticScore: game.metacritic?.score ?? null,
+        releaseDate: game.release_date?.date || "Date inconnue",
+        developers: game.developers || [],
+        screenshots: (game.screenshots || [])
+          .slice(0, 6)
+          .map((shot: { path_full?: string }) => steamCdnUrl(shot.path_full))
+          .filter(Boolean),
+        movies: (game.movies || [])
+          .slice(0, 1)
+          .map((m: { hls_h264?: string; thumbnail?: string }) => ({
+            hls: steamCdnUrl(m.hls_h264),
+            thumbnail: steamCdnUrl(m.thumbnail) ?? "",
+          }))
+          .filter((m: { hls: string | null }) => m.hls),
+        price: parsePriceOverview(game.price_overview, !!game.is_free),
+      };
+    }
+  );
+}
+
 export async function getGameDetails(
   appid: number,
   playtimeForever: number
 ): Promise<GameDetails> {
-  if (!Number.isInteger(appid) || appid <= 0) {
-    throw new Error("appid invalide");
+  const raw = await fetchGameDetailsRaw(appid);
+  return { ...raw, playtimeForever };
+}
+
+// Récupère uniquement les genres/release pour un échantillon de jeux —
+// utilisé par l'agrégat genres et le filtre par décennie.
+export interface GameMeta {
+  appid: number;
+  genres: string[];
+  releaseYear: number | null;
+}
+
+export async function getGameMeta(appid: number): Promise<GameMeta | null> {
+  try {
+    const raw = await fetchGameDetailsRaw(appid);
+    const year = parseReleaseYear(raw.releaseDate);
+    return { appid, genres: raw.genres, releaseYear: year };
+  } catch {
+    return null;
   }
-  const url = `${STEAM_STORE_BASE}/appdetails?appids=${appid}&l=french`;
+}
 
-  const res = await fetch(url, { next: { revalidate: 3600 } });
-  if (!res.ok) throw new Error(`Steam Store ${res.status}`);
-
-  const data = await res.json();
-  const entry = data?.[appid.toString()];
-  if (!entry?.success || !entry.data) {
-    throw new Error(`Détails introuvables pour appid ${appid}`);
-  }
-  const game = entry.data;
-
-  return {
-    appid,
-    name: game.name,
-    headerImage: `https://cdn.cloudflare.steamstatic.com/steam/apps/${appid}/header.jpg`,
-    description: game.short_description || "Aucune description disponible.",
-    genres: (game.genres || []).map((g: { description: string }) => g.description),
-    tags: (game.categories || [])
-      .map((c: { description: string }) => c.description)
-      .slice(0, 5),
-    metacriticScore: game.metacritic?.score ?? null,
-    releaseDate: game.release_date?.date || "Date inconnue",
-    developers: game.developers || [],
-    playtimeForever,
-    screenshots: (game.screenshots || [])
-      .slice(0, 6)
-      .map((s: { path_full: string }) => s.path_full),
-    movies: (game.movies || [])
-      .slice(0, 1)
-      .map((m: {
-        mp4?: { max?: string };
-        webm?: { max?: string };
-        thumbnail: string;
-      }) => ({
-        mp4: m.mp4?.max ?? null,
-        webm: m.webm?.max ?? null,
-        thumbnail: m.thumbnail,
-      })),
-    price: parsePriceOverview(game.price_overview, !!game.is_free),
-  };
+export function parseReleaseYear(releaseDate: string): number | null {
+  // Steam renvoie au format "10 mai 2018" en français ou "May 10, 2018" en anglais.
+  // On extrait juste les 4 chiffres de l'année.
+  const m = releaseDate.match(/(\d{4})/);
+  if (!m) return null;
+  const year = Number(m[1]);
+  return year >= 1970 && year <= 2100 ? year : null;
 }
 
 // Récupère les prix de plusieurs jeux d'un coup en passant des
@@ -286,30 +443,73 @@ export async function getStorePrices(
 ): Promise<Map<number, PriceOverview | null>> {
   const result = new Map<number, PriceOverview | null>();
   const BATCH_SIZE = 50;
-
+  const batches: number[][] = [];
   for (let i = 0; i < appids.length; i += BATCH_SIZE) {
-    const batch = appids.slice(i, i + BATCH_SIZE);
+    batches.push(appids.slice(i, i + BATCH_SIZE));
+  }
+
+  await mapWithConcurrency(batches, 4, async (batch) => {
     const url = `${STEAM_STORE_BASE}/appdetails?appids=${batch.join(
       ","
     )}&filters=price_overview&cc=${encodeURIComponent(cc)}&l=french`;
 
     try {
-      const res = await fetch(url, { next: { revalidate: 60 * 60 * 6 } });
-      if (!res.ok) continue;
+      const res = await fetchWithTimeout(url, {
+        next: { revalidate: 60 * 60 * 6 },
+      });
+      if (!res.ok) return;
       const data = await res.json();
       for (const appid of batch) {
         const entry = data?.[appid.toString()];
-        if (!entry?.success) {
-          result.set(appid, null);
-          continue;
-        }
-        const price = parsePriceOverview(entry.data?.price_overview, false);
-        result.set(appid, price);
+        result.set(
+          appid,
+          entry?.success
+            ? parsePriceOverview(entry.data?.price_overview, false)
+            : null
+        );
       }
     } catch (e) {
       console.error("[steam] price batch failed:", e);
     }
-  }
+  });
 
   return result;
+}
+
+export interface LibraryValue {
+  totalCents: number;
+  totalFormatted: string;
+  currency: string;
+}
+
+export function sumPrices(
+  games: SteamGame[],
+  prices: Map<number, PriceOverview | null>
+): LibraryValue {
+  let totalCents = 0;
+  let currency = "EUR";
+  for (const game of games) {
+    const price = prices.get(game.appid);
+    if (!price || price.isFree) continue;
+    totalCents += price.finalCents;
+    currency = price.currency;
+  }
+  return {
+    totalCents,
+    totalFormatted: formatPrice(totalCents, currency),
+    currency,
+  };
+}
+
+function formatPrice(cents: number, currency: string): string {
+  const value = cents / 100;
+  try {
+    return new Intl.NumberFormat("fr-FR", {
+      style: "currency",
+      currency,
+      maximumFractionDigits: 0,
+    }).format(value);
+  } catch {
+    return `${value.toFixed(0)} ${currency}`;
+  }
 }

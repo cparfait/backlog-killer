@@ -2,43 +2,17 @@
 // Renvoie la liste complète des jeux du joueur connecté.
 
 import { NextResponse } from "next/server";
-import { getIronSession } from "iron-session";
-import { cookies } from "next/headers";
-import { SessionData, sessionOptions } from "@/lib/session";
-import { getOwnedGames } from "@/lib/steam/steamApi";
-import { isSetupComplete } from "@/lib/localConfig";
+import { loadLibrary, requireUser } from "@/lib/api";
 
 export async function GET() {
-  if (!isSetupComplete()) {
-    return NextResponse.json(
-      { error: "Setup requis", code: "setup_required" },
-      { status: 503 }
-    );
-  }
+  const user = await requireUser("library", 60);
+  if (!user.ok) return user.response;
 
-  const session = await getIronSession<SessionData>(
-    await cookies(),
-    sessionOptions
+  const library = await loadLibrary(user.steamid, "library");
+  if (!library.ok) return library.response;
+
+  const games = [...library.games].sort(
+    (a, b) => b.playtime_forever - a.playtime_forever
   );
-
-  if (!session.isLoggedIn || !session.steamid) {
-    return NextResponse.json({ error: "Non connecté" }, { status: 401 });
-  }
-
-  try {
-    const games = await getOwnedGames(session.steamid);
-    const sorted = [...games].sort(
-      (a, b) => b.playtime_forever - a.playtime_forever
-    );
-    return NextResponse.json({ games: sorted, total: sorted.length });
-  } catch (error) {
-    console.error("[library] getOwnedGames failed:", error);
-    return NextResponse.json(
-      {
-        error: "Bibliothèque inaccessible — profil probablement privé",
-        code: "library_inaccessible",
-      },
-      { status: 502 }
-    );
-  }
+  return NextResponse.json({ games, total: games.length });
 }

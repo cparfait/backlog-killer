@@ -7,102 +7,38 @@
 // à part.
 
 import { NextResponse } from "next/server";
-import { getIronSession } from "iron-session";
-import { cookies } from "next/headers";
-import { SessionData, sessionOptions } from "@/lib/session";
-import { getOwnedGames, getStorePrices } from "@/lib/steam/steamApi";
-import { isSetupComplete } from "@/lib/localConfig";
+import { loadLibrary, requireUser } from "@/lib/api";
+import { getStorePrices, sumPrices } from "@/lib/steam/steamApi";
 
 export async function GET() {
-  if (!isSetupComplete()) {
-    return NextResponse.json(
-      { error: "Setup requis", code: "setup_required" },
-      { status: 503 }
-    );
-  }
+  const user = await requireUser("cost", 20);
+  if (!user.ok) return user.response;
 
-  const session = await getIronSession<SessionData>(
-    await cookies(),
-    sessionOptions
-  );
-  if (!session.isLoggedIn || !session.steamid) {
-    return NextResponse.json({ error: "Non connecté" }, { status: 401 });
-  }
+  const library = await loadLibrary(user.steamid, "cost");
+  if (!library.ok) return library.response;
 
-  let games;
-  try {
-    games = await getOwnedGames(session.steamid);
-  } catch (error) {
-    console.error("[cost] getOwnedGames failed:", error);
-    return NextResponse.json(
-      {
-        error: "Bibliothèque inaccessible — profil probablement privé",
-        code: "library_inaccessible",
-      },
-      { status: 502 }
-    );
-  }
+  const prices = await getStorePrices(library.games.map((g) => g.appid));
 
-  const appids = games.map((g) => g.appid);
-  const priceMap = await getStorePrices(appids);
-
-  let totalCents = 0;
-  let currency = "EUR";
-  let priced = 0;
-  let free = 0;
-  let unknown = 0;
-
-  for (const appid of appids) {
-    const p = priceMap.get(appid);
-    if (!p) {
-      unknown++;
-      continue;
-    }
-    if (p.isFree) {
-      free++;
-      continue;
-    }
-    totalCents += p.finalCents;
-    currency = p.currency;
-    priced++;
-  }
-
+  const counts = { total: library.games.length, priced: 0, free: 0, unknown: 0 };
   // Détail par jeu — utilisé côté UI pour trier par prix.
-  const breakdown = games.map((g) => {
-    const p = priceMap.get(g.appid);
+  const games = library.games.map((g) => {
+    const price = prices.get(g.appid);
+    if (!price) counts.unknown++;
+    else if (price.isFree) counts.free++;
+    else counts.priced++;
     return {
       appid: g.appid,
       name: g.name,
       playtime_forever: g.playtime_forever,
-      finalCents: p?.isFree ? 0 : p?.finalCents ?? null,
-      formatted: p?.isFree ? "Gratuit" : p?.formatted ?? null,
-      isFree: p?.isFree ?? false,
+      finalCents: price?.finalCents ?? null,
+      formatted: price?.formatted ?? null,
+      isFree: price?.isFree ?? false,
     };
   });
 
   return NextResponse.json({
-    totalCents,
-    totalFormatted: formatPrice(totalCents, currency),
-    currency,
-    counts: {
-      total: games.length,
-      priced,
-      free,
-      unknown,
-    },
-    games: breakdown,
+    ...sumPrices(library.games, prices),
+    counts,
+    games,
   });
-}
-
-function formatPrice(cents: number, currency: string): string {
-  const value = cents / 100;
-  try {
-    return new Intl.NumberFormat("fr-FR", {
-      style: "currency",
-      currency,
-      maximumFractionDigits: 0,
-    }).format(value);
-  } catch {
-    return `${value.toFixed(0)} ${currency}`;
-  }
 }

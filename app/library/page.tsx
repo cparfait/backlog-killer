@@ -3,64 +3,27 @@
 import { useState, useEffect, useMemo, useRef } from "react";
 import { useRouter } from "next/navigation";
 import Image from "next/image";
+import Link from "next/link";
+import {
+  formatPlaytime,
+  GameCard,
+  type DrawnGame,
+} from "@/app/_components/GameCard";
+import { GameThumb } from "@/app/_components/GameThumb";
+import type { DrawNotice } from "@/lib/steam/drawGame";
+import { buildQuery, DECADES, DEFAULT_FILTERS, GENRES } from "@/lib/filters";
+import { useStoredFilters } from "./useStoredFilters";
 
 // ─── Types ────────────────────────────────────────────────────────────
-interface PriceOverview {
-  finalCents: number;
-  initialCents: number;
-  discountPercent: number;
-  currency: string;
-  formatted: string;
-  isFree: boolean;
-}
-
-interface GameMovie {
-  mp4: string | null;
-  webm: string | null;
-  thumbnail: string;
-}
-
-interface GameDetails {
-  appid: number;
-  name: string;
-  headerImage: string;
-  description: string;
-  genres: string[];
-  tags: string[];
-  metacriticScore: number | null;
-  releaseDate: string;
-  developers: string[];
-  playtimeForever: number;
-  screenshots: string[];
-  movies: GameMovie[];
-  price: PriceOverview | null;
-}
-
-interface HLTBData {
-  mainStory: number | null;
-  mainExtra: number | null;
-  completionist: number | null;
-}
-
-interface OpenCriticData {
-  score: number | null;
-  tier: string | null;
-  reviewCount: number | null;
-}
-
-interface DrawnGame {
-  game: GameDetails;
-  hltb: HLTBData;
-  opencritic: OpenCriticData;
-}
-
 interface RandomResult extends DrawnGame {
+  notice?: DrawNotice | null;
   totalGames: number;
   poolSize: number;
 }
 
 interface DuelResult {
   contenders: [DrawnGame, DrawnGame];
+  notice: DrawNotice | null;
   totalGames: number;
   poolSize: number;
 }
@@ -79,55 +42,26 @@ interface Session {
 
 type Mode = "solo" | "duel";
 
-interface Filters {
-  unplayed: boolean;
-  maxHours: 0 | 2 | 10;
-  minScore: 0 | 70 | 80;
-}
-
-const DEFAULT_FILTERS: Filters = { unplayed: false, maxHours: 0, minScore: 0 };
-
-// ─── Helpers ──────────────────────────────────────────────────────────
-function formatPlaytime(minutes: number): string {
-  if (minutes === 0) return "Jamais joué";
-  const h = Math.floor(minutes / 60);
-  const m = minutes % 60;
-  if (h === 0) return `${m} min`;
-  return `${h}h ${m.toString().padStart(2, "0")}`;
-}
-
-function scoreColor(score: number | null): string {
-  if (!score) return "text-zinc-500";
-  if (score >= 85) return "text-emerald-400";
-  if (score >= 70) return "text-amber-400";
-  return "text-rose-400";
-}
-
-function buildQuery(filters: Filters): string {
-  const params = new URLSearchParams();
-  if (filters.unplayed) params.set("unplayed", "1");
-  if (filters.maxHours > 0) params.set("maxHours", String(filters.maxHours));
-  if (filters.minScore > 0) params.set("minScore", String(filters.minScore));
-  const q = params.toString();
-  return q ? `?${q}` : "";
-}
-
-// Steam sert souvent les vidéos en http://, bloqué en mixed content.
-function toHttps(url: string | null | undefined): string | undefined {
-  if (!url) return undefined;
-  return url.replace(/^http:\/\//, "https://");
-}
+const NOTICES: Record<DrawNotice, string> = {
+  duration_unavailable:
+    "HowLongToBeat ne répond pas : le filtre de durée a été ignoré.",
+  closest_match:
+    "Aucun jeu ne respecte tous tes filtres : voici le plus proche.",
+};
 
 // ─── Roue de la chance ────────────────────────────────────────────────
 function SpinningWheel({ games }: { games: SteamGame[] }) {
+  // Point de départ aléatoire, puis un pas fixe premier avec 16 : la roue
+  // varie d'un tirage à l'autre sans changer pendant l'animation.
+  const [seed] = useState(() => Math.random());
   const samples = useMemo(() => {
     if (games.length === 0) return [];
-    const out: SteamGame[] = [];
-    for (let i = 0; i < 16; i++) {
-      out.push(games[Math.floor(Math.random() * games.length)]);
-    }
-    return out;
-  }, [games]);
+    const start = Math.floor(seed * games.length);
+    return Array.from(
+      { length: 16 },
+      (_, i) => games[(start + i * 7919) % games.length]
+    );
+  }, [games, seed]);
 
   if (samples.length === 0) {
     return (
@@ -150,11 +84,7 @@ function SpinningWheel({ games }: { games: SteamGame[] }) {
               key={i}
               className="w-52 h-28 rounded-xl overflow-hidden flex-shrink-0 bg-black shadow-xl"
             >
-              <img
-                src={`https://cdn.cloudflare.steamstatic.com/steam/apps/${g.appid}/header.jpg`}
-                alt={g.name}
-                className="w-full h-full object-cover opacity-70"
-              />
+              <GameThumb appid={g.appid} name={g.name} variant="header" className="w-full h-full object-cover opacity-70" />
             </div>
           ))}
         </div>
@@ -174,228 +104,12 @@ function SpinningWheel({ games }: { games: SteamGame[] }) {
   );
 }
 
-// ─── Carte d'un jeu tiré ──────────────────────────────────────────────
-function GameCard({
-  drawn,
-  onAccept,
-  highlight,
-  compact,
-}: {
-  drawn: DrawnGame;
-  onAccept?: () => void;
-  highlight?: boolean;
-  compact?: boolean;
-}) {
-  const { game, hltb, opencritic } = drawn;
-  const [showVideo, setShowVideo] = useState(false);
-  const trailer = game.movies[0];
-  const trailerMp4 = toHttps(trailer?.mp4);
-  const trailerWebm = toHttps(trailer?.webm);
-
-  return (
-    <article
-      className={`bg-zinc-900/60 backdrop-blur rounded-3xl overflow-hidden border transition-all ${
-        highlight
-          ? "border-blue-500 ring-2 ring-blue-500/30 shadow-2xl shadow-blue-900/30"
-          : "border-zinc-800 shadow-xl shadow-black/40"
-      }`}
-    >
-      {/* ── Hero : trailer ou jaquette ── */}
-      <div className="relative w-full h-40 bg-black">
-        {showVideo && (trailerMp4 || trailerWebm) ? (
-          <video
-            poster={toHttps(trailer?.thumbnail)}
-            controls
-            autoPlay
-            muted
-            playsInline
-            className="w-full h-full object-cover bg-black"
-          >
-            {trailerMp4 && <source src={trailerMp4} type="video/mp4" />}
-            {trailerWebm && <source src={trailerWebm} type="video/webm" />}
-          </video>
-        ) : (
-          <>
-            <Image
-              src={game.headerImage}
-              alt={game.name}
-              fill
-              className="object-cover"
-              unoptimized
-              priority
-            />
-            <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-transparent" />
-            {(trailerMp4 || trailerWebm) && (
-              <button
-                onClick={() => setShowVideo(true)}
-                className="absolute inset-0 flex items-center justify-center bg-black/30 hover:bg-black/50 transition-colors group"
-                aria-label="Lire le trailer"
-              >
-                <span className="bg-white/95 text-black w-16 h-16 rounded-full flex items-center justify-center text-2xl shadow-2xl group-hover:scale-110 transition-transform">
-                  ▶
-                </span>
-              </button>
-            )}
-            {game.price?.discountPercent ? (
-              <div className="absolute top-4 left-4 bg-emerald-500 text-black font-bold text-sm px-3 py-1.5 rounded-lg shadow-lg">
-                -{game.price.discountPercent}%
-              </div>
-            ) : null}
-            {opencritic.score && opencritic.score >= 85 && (
-              <div className="absolute top-4 right-4 bg-amber-500 text-black font-bold text-xs px-3 py-1.5 rounded-lg shadow-lg flex items-center gap-1">
-                ⭐ {opencritic.score}
-              </div>
-            )}
-          </>
-        )}
-      </div>
-
-      <div className={`${compact ? "p-5 space-y-4" : "p-7 space-y-5"}`}>
-        {/* ── Titre + meta ── */}
-        <header>
-          <h3 className={`${compact ? "text-2xl" : "text-3xl"} font-bold text-white tracking-tight`}>
-            {game.name}
-          </h3>
-          <p className="text-zinc-500 text-sm mt-1.5">
-            {game.developers.join(", ")} <span className="text-zinc-700 mx-1">·</span> {game.releaseDate}
-          </p>
-        </header>
-
-        {/* ── Description ── */}
-        <p className="text-zinc-300 text-sm leading-relaxed line-clamp-3">
-          {game.description}
-        </p>
-
-        {/* ── Tags ── */}
-        {(game.genres.length > 0 || game.tags.length > 0) && (
-          <div className="flex flex-wrap gap-1.5">
-            {[...game.genres, ...game.tags].slice(0, 7).map((tag) => (
-              <span
-                key={tag}
-                className="bg-zinc-800/60 border border-zinc-700/60 text-zinc-300 text-xs px-2.5 py-1 rounded-md"
-              >
-                {tag}
-              </span>
-            ))}
-          </div>
-        )}
-
-        {/* ── Screenshots ── */}
-        {!compact && game.screenshots.length > 0 && (
-          <div className="flex gap-2 overflow-x-auto pb-2 -mx-1 px-1 scrollbar-thin">
-            {game.screenshots.slice(0, 5).map((url) => (
-              <img
-                key={url}
-                src={toHttps(url)}
-                alt=""
-                className="h-24 rounded-lg flex-shrink-0 object-cover border border-zinc-800"
-              />
-            ))}
-          </div>
-        )}
-
-        {/* ── Stats ── */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-          <Stat
-            value={opencritic.score ?? "—"}
-            label="OpenCritic"
-            colorClass={scoreColor(opencritic.score)}
-          />
-          <Stat
-            value={hltb.mainStory ? `${hltb.mainStory}h` : "—"}
-            label="Histoire"
-          />
-          <Stat
-            value={formatPlaytime(game.playtimeForever)}
-            label="Ton temps"
-            colorClass="text-blue-400"
-          />
-          <PriceStat price={game.price} />
-        </div>
-
-        {/* ── Actions ── */}
-        <div className="flex flex-col sm:flex-row gap-2 pt-1">
-          <a
-            href={`steam://run/${game.appid}`}
-            className="flex-1 bg-blue-600 hover:bg-blue-500 active:scale-[0.98] text-white font-semibold text-center py-3 rounded-xl transition-all flex items-center justify-center gap-2"
-          >
-            ▶ Lancer dans Steam
-          </a>
-          <a
-            href={`https://store.steampowered.com/app/${game.appid}`}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="bg-zinc-800/60 hover:bg-zinc-800 border border-zinc-700 hover:border-zinc-600 text-zinc-200 font-medium px-5 py-3 rounded-xl transition-colors text-center"
-          >
-            Steam Store
-          </a>
-        </div>
-
-        {onAccept && (
-          <button
-            onClick={onAccept}
-            className="w-full bg-emerald-600 hover:bg-emerald-500 active:scale-[0.98] text-white font-semibold py-3 rounded-xl transition-all"
-          >
-            ⚔️ Je choisis celui-ci
-          </button>
-        )}
-      </div>
-    </article>
-  );
-}
-
-function Stat({
-  value,
-  label,
-  colorClass,
-}: {
-  value: React.ReactNode;
-  label: string;
-  colorClass?: string;
-}) {
-  return (
-    <div className="bg-black/30 rounded-xl p-3 text-center min-w-0 border border-zinc-800/50">
-      <p className={`text-lg font-bold truncate ${colorClass ?? "text-white"}`}>
-        {value}
-      </p>
-      <p className="text-zinc-500 text-[10px] mt-1 uppercase tracking-wider truncate">
-        {label}
-      </p>
-    </div>
-  );
-}
-
-function PriceStat({ price }: { price: PriceOverview | null }) {
-  return (
-    <div className="bg-black/30 rounded-xl p-3 text-center min-w-0 border border-zinc-800/50">
-      {price?.isFree ? (
-        <p className="text-lg font-bold text-emerald-400 truncate">Gratuit</p>
-      ) : price ? (
-        <>
-          <p className="text-lg font-bold text-white truncate">
-            {price.formatted}
-          </p>
-          {price.discountPercent > 0 && (
-            <p className="text-[10px] text-zinc-500 line-through truncate">
-              {(price.initialCents / 100).toFixed(2)}€
-            </p>
-          )}
-        </>
-      ) : (
-        <p className="text-lg font-bold text-zinc-500">—</p>
-      )}
-      <p className="text-zinc-500 text-[10px] mt-1 uppercase tracking-wider truncate">
-        Prix
-      </p>
-    </div>
-  );
-}
-
 // ─── Page ─────────────────────────────────────────────────────────────
 export default function LibraryPage() {
   const router = useRouter();
   const [mode, setMode] = useState<Mode>("solo");
-  const [filters, setFilters] = useState<Filters>(DEFAULT_FILTERS);
+  const { filters: storedFilters, setFilters } = useStoredFilters();
+  const filters = storedFilters ?? DEFAULT_FILTERS;
   const [solo, setSolo] = useState<RandomResult | null>(null);
   const [duel, setDuel] = useState<DuelResult | null>(null);
   const [chosen, setChosen] = useState<DrawnGame | null>(null);
@@ -445,6 +159,7 @@ export default function LibraryPage() {
         setDuel(null);
       }
     } catch (e) {
+      if (seq !== drawSeq.current) return;
       setError(e instanceof Error ? e.message : "Erreur inconnue");
     } finally {
       if (seq === drawSeq.current) setLoadingDraw(false);
@@ -474,27 +189,15 @@ export default function LibraryPage() {
       if (data.error) throw new Error(data.error);
       setSolo(data);
     } catch (e) {
+      if (seq !== drawSeq.current) return;
       setError(e instanceof Error ? e.message : "Erreur inconnue");
     } finally {
       if (seq === drawSeq.current) setLoadingDraw(false);
     }
   };
 
-  const fetchLibrary = async () => {
-    try {
-      const res = await fetch("/api/library");
-      const data = await res.json();
-      if (data.code === "setup_required") {
-        router.replace("/setup");
-        return;
-      }
-      setGames(data.games || []);
-    } finally {
-      setLoadingLibrary(false);
-    }
-  };
-
   useEffect(() => {
+    if (!storedFilters) return;
     // Si on arrive avec ?game=APPID, on charge directement ce jeu
     // au lieu de tirer au hasard.
     if (typeof window !== "undefined") {
@@ -503,6 +206,9 @@ export default function LibraryPage() {
       if (gameParam) {
         const appid = Number(gameParam);
         if (Number.isInteger(appid) && appid > 0) {
+          // Lance un chargement réseau : l'indicateur d'attente doit
+          // s'afficher tout de suite.
+          // eslint-disable-next-line react-hooks/set-state-in-effect
           fetchGame(appid);
           // Nettoie l'URL pour éviter qu'un refresh recharge en boucle
           window.history.replaceState({}, "", "/library");
@@ -512,14 +218,18 @@ export default function LibraryPage() {
     }
     fetchDraw();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, filters]);
+  }, [mode, storedFilters]);
 
   useEffect(() => {
-    fetchLibrary();
+    fetch("/api/library")
+      .then((r) => r.json())
+      .then((data) => setGames(data.games ?? []))
+      .catch(() => {}) // le tirage affiche déjà l'erreur
+      .finally(() => setLoadingLibrary(false));
     fetch("/api/auth/session")
       .then((r) => r.json())
-      .then(setSession);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+      .then(setSession)
+      .catch(() => {});
   }, []);
 
   const filteredGames = games.filter((g) =>
@@ -528,8 +238,14 @@ export default function LibraryPage() {
 
   const totalGames = solo?.totalGames ?? duel?.totalGames ?? games.length ?? 0;
   const poolSize = solo?.poolSize ?? duel?.poolSize ?? null;
+  const notice = solo?.notice ?? duel?.notice ?? null;
   const hasFilters =
-    filters.unplayed || filters.maxHours > 0 || filters.minScore > 0;
+    filters.unplayed ||
+    filters.maxHours > 0 ||
+    filters.minScore > 0 ||
+    filters.notPlayedSinceMonths > 0 ||
+    filters.genres.length > 0 ||
+    filters.decades.length > 0;
 
   return (
     <main className="min-h-screen bg-gradient-to-br from-zinc-950 via-zinc-950 to-zinc-900 text-white">
@@ -537,12 +253,12 @@ export default function LibraryPage() {
       {/* ── Header ── */}
       <header className="sticky top-0 z-30 bg-zinc-950/80 backdrop-blur border-b border-zinc-800/60">
         <div className="max-w-[1600px] mx-auto px-6 lg:px-10 py-4 flex items-center gap-4">
-          <a
+          <Link
             href="/"
             className="text-zinc-400 hover:text-white transition-colors text-sm font-medium"
           >
             ← Accueil
-          </a>
+          </Link>
           <div className="h-6 w-px bg-zinc-800" />
           <h1 className="text-lg font-bold tracking-tight">🎮 Backlog Killer</h1>
           <div className="ml-auto flex items-center gap-3">
@@ -557,12 +273,12 @@ export default function LibraryPage() {
                 </span>
               )}
             </button>
-            <a
+            <Link
               href="/library/compare"
               className="text-sm text-zinc-300 hover:text-white bg-zinc-900/60 hover:bg-zinc-800 border border-zinc-800 hover:border-zinc-700 px-4 py-2 rounded-lg transition-all"
             >
               👥 Comparer
-            </a>
+            </Link>
             {session?.isLoggedIn && session.avatar && (
               <div className="flex items-center gap-2 bg-zinc-900/60 border border-zinc-800 px-3 py-1.5 rounded-lg">
                 <Image
@@ -651,14 +367,90 @@ export default function LibraryPage() {
                   }))
                 }
               />
+              <FilterChip
+                label="💤 Oublié 6 mois"
+                active={filters.notPlayedSinceMonths === 6}
+                onClick={() =>
+                  setFilters((f) => ({
+                    ...f,
+                    notPlayedSinceMonths:
+                      f.notPlayedSinceMonths === 6 ? 0 : 6,
+                  }))
+                }
+              />
+              <FilterChip
+                label="🕰️ Oublié 1 an"
+                active={filters.notPlayedSinceMonths === 12}
+                onClick={() =>
+                  setFilters((f) => ({
+                    ...f,
+                    notPlayedSinceMonths:
+                      f.notPlayedSinceMonths === 12 ? 0 : 12,
+                  }))
+                }
+              />
               {hasFilters && (
                 <button
-                  onClick={() => setFilters(DEFAULT_FILTERS)}
+                  onClick={() => setFilters(() => DEFAULT_FILTERS)}
                   className="text-xs text-zinc-500 hover:text-zinc-300 ml-auto"
                 >
                   Tout réinitialiser
                 </button>
               )}
+            </div>
+
+            {/* Filtres avancés : genres + décennies */}
+            <div className="space-y-3 pt-1 border-t border-zinc-800/40">
+              <div>
+                <p className="text-xs text-zinc-500 uppercase tracking-wider mb-2 mt-2">
+                  Genre
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {GENRES.map(({ value: genre, label }) => {
+                    const active = filters.genres.includes(genre);
+                    return (
+                      <FilterChip
+                        key={genre}
+                        label={label}
+                        active={active}
+                        onClick={() =>
+                          setFilters((f) => ({
+                            ...f,
+                            genres: active
+                              ? f.genres.filter((x) => x !== genre)
+                              : [...f.genres, genre],
+                          }))
+                        }
+                      />
+                    );
+                  })}
+                </div>
+              </div>
+              <div>
+                <p className="text-xs text-zinc-500 uppercase tracking-wider mb-2">
+                  Décennie de sortie
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {DECADES.map((d) => {
+                    const active = filters.decades.includes(d.value);
+                    return (
+                      <FilterChip
+                        key={d.value}
+                        label={d.label}
+                        active={active}
+                        onClick={() =>
+                          setFilters((f) => ({
+                            ...f,
+                            decades: active
+                              ? f.decades.filter((x) => x !== d.value)
+                              : [...f.decades, d.value],
+                          }))
+                        }
+                      />
+                    );
+                  })}
+                </div>
+              </div>
             </div>
 
             {poolSize !== null && (
@@ -669,6 +461,15 @@ export default function LibraryPage() {
               </p>
             )}
           </div>
+
+          {notice && !loadingDraw && !error && (
+            <p
+              role="status"
+              className="bg-amber-950/30 border border-amber-900/50 text-amber-200 text-sm rounded-xl px-4 py-3"
+            >
+              {NOTICES[notice]}
+            </p>
+          )}
 
           {/* Contenu : roue / erreur / résultat */}
           {loadingDraw ? (
@@ -773,6 +574,7 @@ function LibraryDrawer({
           open ? "translate-x-0" : "translate-x-full"
         }`}
         role="dialog"
+        inert={!open}
         aria-label="Ma bibliothèque Steam"
       >
         {/* Header */}
@@ -803,7 +605,6 @@ function LibraryDrawer({
             placeholder="🔍 Rechercher un jeu..."
             value={search}
             onChange={(e) => onSearchChange(e.target.value)}
-            autoFocus
             className="w-full bg-zinc-900/60 border border-zinc-800 text-white placeholder-zinc-500 rounded-xl px-4 py-2.5 text-sm outline-none focus:border-blue-600 focus:bg-zinc-900 transition-colors"
           />
         </div>
@@ -827,14 +628,7 @@ function LibraryDrawer({
                       : "bg-zinc-900/40 hover:bg-zinc-800/60 border-zinc-800 hover:border-zinc-700"
                   }`}
                 >
-                  <img
-                    src={`https://cdn.cloudflare.steamstatic.com/steam/apps/${game.appid}/capsule_sm_120.jpg`}
-                    alt={game.name}
-                    className="w-12 h-6 object-cover rounded flex-shrink-0"
-                    onError={(e) => {
-                      (e.target as HTMLImageElement).style.display = "none";
-                    }}
-                  />
+                  <GameThumb appid={game.appid} name={game.name} className="w-12 h-6 object-cover rounded flex-shrink-0" />
                   <div className="flex-1 min-w-0">
                     <p
                       className={`text-sm font-medium truncate ${

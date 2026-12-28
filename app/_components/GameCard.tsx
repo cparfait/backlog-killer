@@ -3,55 +3,13 @@
 import { useState } from "react";
 import Image from "next/image";
 
-// ─── Types partagés (UI) ──────────────────────────────────────────────
-export interface PriceOverview {
-  finalCents: number;
-  initialCents: number;
-  discountPercent: number;
-  currency: string;
-  formatted: string;
-  isFree: boolean;
-}
+import type {
+  PlayerAchievements,
+  PriceOverview,
+} from "@/lib/steam/steamApi";
+import type { DrawnGame } from "@/lib/steam/drawGame";
 
-export interface GameMovie {
-  mp4: string | null;
-  webm: string | null;
-  thumbnail: string;
-}
-
-export interface GameDetails {
-  appid: number;
-  name: string;
-  headerImage: string;
-  description: string;
-  genres: string[];
-  tags: string[];
-  metacriticScore: number | null;
-  releaseDate: string;
-  developers: string[];
-  playtimeForever: number;
-  screenshots: string[];
-  movies: GameMovie[];
-  price: PriceOverview | null;
-}
-
-export interface HLTBData {
-  mainStory: number | null;
-  mainExtra: number | null;
-  completionist: number | null;
-}
-
-export interface OpenCriticData {
-  score: number | null;
-  tier: string | null;
-  reviewCount: number | null;
-}
-
-export interface DrawnGame {
-  game: GameDetails;
-  hltb: HLTBData;
-  opencritic: OpenCriticData;
-}
+export type { DrawnGame };
 
 // ─── Helpers ──────────────────────────────────────────────────────────
 export function formatPlaytime(minutes: number): string {
@@ -62,18 +20,14 @@ export function formatPlaytime(minutes: number): string {
   return `${h}h ${m.toString().padStart(2, "0")}`;
 }
 
-export function scoreColor(score: number | null): string {
+function scoreColor(score: number | null): string {
   if (!score) return "text-zinc-500";
   if (score >= 85) return "text-emerald-400";
   if (score >= 70) return "text-amber-400";
   return "text-rose-400";
 }
 
-// Steam sert souvent les vidéos en http:// — bloqué en mixed content.
-export function toHttps(url: string | null | undefined): string | undefined {
-  if (!url) return undefined;
-  return url.replace(/^http:\/\//, "https://");
-}
+const HLS_MIME = "application/vnd.apple.mpegurl";
 
 // ─── Composant ────────────────────────────────────────────────────────
 export function GameCard({
@@ -87,11 +41,21 @@ export function GameCard({
   highlight?: boolean;
   compact?: boolean;
 }) {
-  const { game, hltb, opencritic } = drawn;
+  const { game, hltb, opencritic, achievements } = drawn;
   const [showVideo, setShowVideo] = useState(false);
   const trailer = game.movies[0];
-  const trailerMp4 = toHttps(trailer?.mp4);
-  const trailerWebm = toHttps(trailer?.webm);
+  const score = opencritic.score ?? game.metacriticScore;
+  const storeUrl = `https://store.steampowered.com/app/${game.appid}`;
+
+  // Steam ne diffuse plus ses trailers qu'en HLS. Les navigateurs qui ne
+  // le lisent pas (Firefox) ouvrent la page du jeu à la place.
+  const playTrailer = () => {
+    if (document.createElement("video").canPlayType(HLS_MIME)) {
+      setShowVideo(true);
+    } else {
+      window.open(storeUrl, "_blank", "noopener,noreferrer");
+    }
+  };
 
   return (
     <article
@@ -102,18 +66,17 @@ export function GameCard({
       }`}
     >
       <div className="relative w-full h-40 bg-black">
-        {showVideo && (trailerMp4 || trailerWebm) ? (
+        {showVideo && trailer ? (
           <video
-            poster={toHttps(trailer?.thumbnail)}
+            src={trailer.hls}
+            poster={trailer.thumbnail || undefined}
+            onError={() => setShowVideo(false)}
             controls
             autoPlay
             muted
             playsInline
             className="w-full h-full object-cover bg-black"
-          >
-            {trailerMp4 && <source src={trailerMp4} type="video/mp4" />}
-            {trailerWebm && <source src={trailerWebm} type="video/webm" />}
-          </video>
+          />
         ) : (
           <>
             <Image
@@ -125,9 +88,9 @@ export function GameCard({
               priority
             />
             <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-transparent" />
-            {(trailerMp4 || trailerWebm) && (
+            {trailer && (
               <button
-                onClick={() => setShowVideo(true)}
+                onClick={playTrailer}
                 className="absolute inset-0 flex items-center justify-center bg-black/30 hover:bg-black/50 transition-colors group"
                 aria-label="Lire le trailer"
               >
@@ -141,9 +104,9 @@ export function GameCard({
                 -{game.price.discountPercent}%
               </div>
             ) : null}
-            {opencritic.score && opencritic.score >= 85 && (
+            {score != null && score >= 85 && (
               <div className="absolute top-4 right-4 bg-amber-500 text-black font-bold text-xs px-3 py-1.5 rounded-lg shadow-lg flex items-center gap-1">
-                ⭐ {opencritic.score}
+                ⭐ {score}
               </div>
             )}
           </>
@@ -169,7 +132,7 @@ export function GameCard({
 
         {(game.genres.length > 0 || game.tags.length > 0) && (
           <div className="flex flex-wrap gap-1.5">
-            {[...game.genres, ...game.tags].slice(0, 7).map((tag) => (
+            {[...new Set([...game.genres, ...game.tags])].slice(0, 7).map((tag) => (
               <span
                 key={tag}
                 className="bg-zinc-800/60 border border-zinc-700/60 text-zinc-300 text-xs px-2.5 py-1 rounded-md"
@@ -183,9 +146,11 @@ export function GameCard({
         {!compact && game.screenshots.length > 0 && (
           <div className="flex gap-2 overflow-x-auto pb-2 -mx-1 px-1 scrollbar-thin">
             {game.screenshots.slice(0, 5).map((url) => (
+              // eslint-disable-next-line @next/next/no-img-element
               <img
                 key={url}
-                src={toHttps(url)}
+                src={url}
+                loading="lazy"
                 alt=""
                 className="h-24 rounded-lg flex-shrink-0 object-cover border border-zinc-800"
               />
@@ -195,9 +160,13 @@ export function GameCard({
 
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
           <Stat
-            value={opencritic.score ?? "—"}
-            label="OpenCritic"
-            colorClass={scoreColor(opencritic.score)}
+            value={score ?? "—"}
+            label={
+              opencritic.score == null && score != null
+                ? "Metacritic"
+                : "OpenCritic"
+            }
+            colorClass={scoreColor(score)}
           />
           <Stat
             value={hltb.mainStory ? `${hltb.mainStory}h` : "—"}
@@ -211,6 +180,10 @@ export function GameCard({
           <PriceStat price={game.price} />
         </div>
 
+        {achievements && achievements.total > 0 && (
+          <AchievementsBar achievements={achievements} />
+        )}
+
         <div className="flex flex-col sm:flex-row gap-2 pt-1">
           <a
             href={`steam://run/${game.appid}`}
@@ -219,7 +192,7 @@ export function GameCard({
             ▶ Lancer dans Steam
           </a>
           <a
-            href={`https://store.steampowered.com/app/${game.appid}`}
+            href={storeUrl}
             target="_blank"
             rel="noopener noreferrer"
             className="bg-zinc-800/60 hover:bg-zinc-800 border border-zinc-700 hover:border-zinc-600 text-zinc-200 font-medium px-5 py-3 rounded-xl transition-colors text-center"
@@ -262,6 +235,49 @@ function Stat({
   );
 }
 
+function AchievementsBar({
+  achievements,
+}: {
+  achievements: PlayerAchievements;
+}) {
+  const { unlocked, total, percent } = achievements;
+  const fillClass =
+    percent >= 90
+      ? "bg-gradient-to-r from-amber-400 to-amber-300"
+      : percent >= 50
+      ? "bg-gradient-to-r from-blue-500 to-violet-500"
+      : percent > 0
+      ? "bg-gradient-to-r from-emerald-500 to-emerald-400"
+      : "bg-zinc-700";
+  const textClass =
+    percent >= 90
+      ? "text-amber-300"
+      : percent >= 50
+      ? "text-blue-300"
+      : percent > 0
+      ? "text-emerald-300"
+      : "text-zinc-400";
+  return (
+    <div className="bg-black/30 border border-zinc-800/50 rounded-xl p-3">
+      <div className="flex items-baseline justify-between mb-2">
+        <p className="text-zinc-500 text-[10px] uppercase tracking-wider">
+          🏆 Succès débloqués
+        </p>
+        <p className={`text-sm font-semibold ${textClass}`}>
+          {unlocked} / {total}{" "}
+          <span className="text-zinc-500 font-normal">· {percent}%</span>
+        </p>
+      </div>
+      <div className="h-2 bg-zinc-800 rounded-full overflow-hidden">
+        <div
+          className={`h-full transition-all duration-700 ${fillClass}`}
+          style={{ width: `${percent}%` }}
+        />
+      </div>
+    </div>
+  );
+}
+
 function PriceStat({ price }: { price: PriceOverview | null }) {
   return (
     <div className="bg-black/30 rounded-xl p-3 text-center min-w-0 border border-zinc-800/50">
@@ -274,7 +290,10 @@ function PriceStat({ price }: { price: PriceOverview | null }) {
           </p>
           {price.discountPercent > 0 && (
             <p className="text-[10px] text-zinc-500 line-through truncate">
-              {(price.initialCents / 100).toFixed(2)}€
+              {(price.initialCents / 100).toLocaleString("fr-FR", {
+                style: "currency",
+                currency: price.currency,
+              })}
             </p>
           )}
         </>

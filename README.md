@@ -18,7 +18,7 @@
 - 🔗 **Auth Steam** — connexion en un clic, pas de compte supplémentaire à gérer
 - 👥 **Multi-utilisateurs** — tes amis peuvent se connecter avec leur propre compte Steam
 - 🎬 **Trailer intégré** — regarde le trailer du jeu tiré sans quitter l'appli
-- ⭐ **Score OpenCritic** — pour savoir si le jeu vaut vraiment le coup avant de lancer
+- ⭐ **Note de la presse** — OpenCritic ou Metacritic, pour savoir si le jeu vaut vraiment le coup avant de lancer
 - 📸 **Screenshots** — parce qu'on juge un jeu à sa couverture (et à ses screenshots)
 - 🏆 **Comparaison de bibliothèques** — découvre les jeux en commun avec tes amis
 
@@ -38,7 +38,7 @@
 
 ## 🚀 Installation en local
 
-**Prérequis :** Node.js 18+
+**Prérequis :** Node.js 22.13+
 
 ```bash
 git clone https://github.com/cparfait/backlog-killer.git
@@ -51,7 +51,7 @@ Ouvre [http://localhost:3000](http://localhost:3000) et laisse l'app te juger po
 
 ### Clé API Steam
 
-Au premier lancement, l'app te demande une clé API Steam. Tu peux en obtenir une gratuitement sur [steamcommunity.com/dev/apikey](https://steamcommunity.com/dev/apikey). Elle reste côté serveur, tes amis n't en ont pas besoin.
+Au premier lancement, l'app te demande une clé API Steam. Tu peux en obtenir une gratuitement sur [steamcommunity.com/dev/apikey](https://steamcommunity.com/dev/apikey). Elle reste côté serveur, tes amis n'en ont pas besoin.
 
 > ⚠️ Ton profil Steam (et celui de tes amis) doit être en **public** pour que l'API puisse lire la bibliothèque de jeux.
 
@@ -71,6 +71,10 @@ SESSION_SECRET=une_chaîne_aléatoire_32_chars_minimum
 APP_BASE_URL=https://backlog.ton-domaine.com
 NODE_ENV=production
 ```
+
+> `APP_BASE_URL` doit être l'adresse exacte tapée dans le navigateur : toute requête adressée à un autre hôte est refusée (erreur 421). Hors `localhost`, `STEAM_API_KEY` est obligatoire car la page `/setup` est désactivée.
+
+> Le cache est conservé dans le volume `data`.
 
 > Génère un `SESSION_SECRET` solide avec : `openssl rand -hex 32`
 
@@ -103,6 +107,33 @@ Le conteneur tourne sur le port `3000` et se connecte au réseau `npm_default`. 
 
 ---
 
+## 🔒 Sécurité
+
+- En local, `npm run dev` et `npm start` n'écoutent que sur `127.0.0.1`. Pour ouvrir au réseau sans Docker : `npm start -- -H 0.0.0.0`, avec `APP_BASE_URL` défini.
+- Derrière un reverse proxy, utilise HTTPS et transmets l'en-tête `Host` d'origine (Nginx Proxy Manager le fait par défaut).
+- Les quotas par utilisateur sont en mémoire : ils supposent une seule instance.
+
+---
+
+## 🌐 Services externes
+
+- **Steam** — les trailers sont en HLS ; un navigateur qui ne le lit pas (Firefox) ouvre la page Steam du jeu.
+- **OpenCritic** — son API exige désormais une clé : la note Metacritic fournie par Steam prend le relais.
+- **HowLongToBeat** — le site bloque les accès automatisés : le filtre de durée est ignoré, avec un message.
+
+---
+
+## 🧪 Vérifications
+
+```bash
+npm test
+npm run typecheck
+npm run lint
+npm run build
+```
+
+---
+
 ## 📁 Structure du projet
 
 ```
@@ -114,6 +145,7 @@ backlog-killer/
 ├── lib/
 │   ├── steam/        # Client Steam API + vérification OpenID
 │   └── session.ts    # Config iron-session
+├── proxy.ts          # Contrôle de l'hôte et Content-Security-Policy
 └── public/           # Assets statiques
 ```
 

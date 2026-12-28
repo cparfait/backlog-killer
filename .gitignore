@@ -32,12 +32,17 @@ yarn-error.log*
 
 # env files (can opt-in for committing if needed)
 .env*
+!.env.example
 
 # local config (clé API Steam, secret de session) — ne JAMAIS commiter
 .local-config.json
+.local-config.json.tmp
 
 # Claude Code local settings
 .claude/
+
+# Persistent disk cache (lib/cache.ts)
+.cache/
 
 # vercel
 .vercel

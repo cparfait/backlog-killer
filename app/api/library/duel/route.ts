@@ -2,12 +2,9 @@
 //
 // Tire DEUX jeux au hasard pour permettre à l'utilisateur de choisir.
 
-import { NextRequest, NextResponse } from "next/server";
-import { getIronSession } from "iron-session";
-import { cookies } from "next/headers";
-import { SessionData, sessionOptions } from "@/lib/session";
-import { getOwnedGames } from "@/lib/steam/steamApi";
-import { isSetupComplete } from "@/lib/localConfig";
+import { NextResponse, type NextRequest } from "next/server";
+import { apiError, loadLibrary, requireUser } from "@/lib/api";
+import { getPlayerAchievements } from "@/lib/steam/steamApi";
 import {
   applyPreFilters,
   drawOne,
@@ -15,66 +12,48 @@ import {
 } from "@/lib/steam/drawGame";
 
 export async function GET(request: NextRequest) {
-  if (!isSetupComplete()) {
-    return NextResponse.json(
-      { error: "Setup requis", code: "setup_required" },
-      { status: 503 }
-    );
-  }
+  const user = await requireUser("draw", 30);
+  if (!user.ok) return user.response;
 
-  const session = await getIronSession<SessionData>(
-    await cookies(),
-    sessionOptions
-  );
-  if (!session.isLoggedIn || !session.steamid) {
-    return NextResponse.json({ error: "Non connecté" }, { status: 401 });
-  }
+  const library = await loadLibrary(user.steamid, "duel");
+  if (!library.ok) return library.response;
 
   const filters = parseFiltersFromQuery(request.nextUrl.searchParams);
-
-  let games;
-  try {
-    games = await getOwnedGames(session.steamid);
-  } catch (error) {
-    console.error("[duel] getOwnedGames failed:", error);
-    return NextResponse.json(
-      {
-        error: "Bibliothèque inaccessible — profil probablement privé",
-        code: "library_inaccessible",
-      },
-      { status: 502 }
-    );
-  }
-
-  const pool = applyPreFilters(games, filters);
+  const pool = applyPreFilters(library.games, filters);
   if (pool.length < 2) {
-    return NextResponse.json(
-      {
-        error: "Pas assez de jeux pour un duel avec ces filtres",
-        code: "no_match",
-      },
-      { status: 404 }
+    return apiError(
+      404,
+      "Pas assez de jeux pour un duel avec ces filtres",
+      "no_match"
     );
   }
 
   const first = await drawOne(pool, filters);
-  if (!first) {
-    return NextResponse.json(
-      { error: "Aucun jeu trouvé", code: "no_match" },
-      { status: 404 }
-    );
-  }
-  const second = await drawOne(pool, filters, new Set([first.game.appid]));
+  if (!first) return apiError(404, "Aucun jeu trouvé", "no_match");
+
+  const second = await drawOne(
+    pool,
+    filters,
+    new Set([first.drawn.game.appid])
+  );
   if (!second) {
-    return NextResponse.json(
-      { error: "Un seul jeu trouvé pour le duel", code: "no_match" },
-      { status: 404 }
-    );
+    return apiError(404, "Un seul jeu trouvé pour le duel", "no_match");
   }
 
+  const contenders = await Promise.all(
+    [first.drawn, second.drawn].map(async (drawn) => ({
+      ...drawn,
+      achievements: await getPlayerAchievements(
+        user.steamid,
+        drawn.game.appid
+      ).catch(() => null),
+    }))
+  );
+
   return NextResponse.json({
-    contenders: [first, second],
-    totalGames: games.length,
+    contenders,
+    notice: first.notice ?? second.notice,
+    totalGames: library.games.length,
     poolSize: pool.length,
   });
 }

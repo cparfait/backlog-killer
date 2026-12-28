@@ -5,42 +5,24 @@
 // soit publique côté Steam (sinon 401).
 
 import { NextResponse } from "next/server";
-import { getIronSession } from "iron-session";
-import { cookies } from "next/headers";
-import { SessionData, sessionOptions } from "@/lib/session";
-import { getFriends } from "@/lib/steam/steamApi";
-import { isSetupComplete } from "@/lib/localConfig";
+import { apiError, requireUser } from "@/lib/api";
+import { FriendsPrivateError, getFriends } from "@/lib/steam/steamApi";
 
 export async function GET() {
-  if (!isSetupComplete()) {
-    return NextResponse.json(
-      { error: "Setup requis", code: "setup_required" },
-      { status: 503 }
-    );
-  }
-
-  const session = await getIronSession<SessionData>(
-    await cookies(),
-    sessionOptions
-  );
-  if (!session.isLoggedIn || !session.steamid) {
-    return NextResponse.json({ error: "Non connecté" }, { status: 401 });
-  }
+  const user = await requireUser("friends", 20);
+  if (!user.ok) return user.response;
 
   try {
-    const friends = await getFriends(session.steamid);
-    return NextResponse.json({ friends });
+    return NextResponse.json({ friends: await getFriends(user.steamid) });
   } catch (e) {
+    if (e instanceof FriendsPrivateError) {
+      return apiError(
+        502,
+        "Ta liste d'amis Steam est privée",
+        "friends_private"
+      );
+    }
     console.error("[friends] failed:", e);
-    const message = e instanceof Error ? e.message : "Erreur";
-    return NextResponse.json(
-      {
-        error: message,
-        code: /privée|priv/i.test(message)
-          ? "friends_private"
-          : "friends_error",
-      },
-      { status: 502 }
-    );
+    return apiError(502, "Liste d'amis indisponible", "friends_error");
   }
 }

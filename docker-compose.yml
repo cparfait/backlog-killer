@@ -9,3 +9,8 @@ services:
       - APP_BASE_URL=${APP_BASE_URL}
     ports:
       - "3000:3000"
+    volumes:
+      - data:/data
+
+volumes:
+  data:

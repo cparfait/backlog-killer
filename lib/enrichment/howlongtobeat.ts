@@ -10,6 +10,13 @@
 //   3. y extraire le path /api/<word>/<hash> de l'endpoint de recherche
 //   4. POST ce endpoint avec le payload de recherche
 // L'endpoint est mis en cache 1h ; en cas d'erreur il est invalidé.
+//
+// HLTB place désormais son site derrière une protection anti-robot. On ne
+// cherche pas à la contourner : le coupe-circuit s'ouvre, les durées sont
+// absentes et le filtre de durée est signalé comme ignoré.
+
+import { memoize, TTL } from "../cache.ts";
+import { CircuitBreaker, fetchWithTimeout } from "../http.ts";
 
 export interface HLTBData {
   mainStory: number | null;     // heures
@@ -22,6 +29,18 @@ const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
   "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
+const EMPTY: HLTBData = {
+  mainStory: null,
+  mainExtra: null,
+  completionist: null,
+};
+
+const breaker = new CircuitBreaker("hltb", TTL.sixHours);
+
+export function isHltbAvailable(): boolean {
+  return !breaker.isOpen;
+}
+
 let cachedEndpoint: string | null = null;
 let cachedAt = 0;
 const CACHE_TTL_MS = 60 * 60 * 1000;
@@ -32,7 +51,7 @@ async function discoverEndpoint(): Promise<string | null> {
   }
 
   try {
-    const homeRes = await fetch(HLTB_HOST + "/", {
+    const homeRes = await fetchWithTimeout(HLTB_HOST + "/", {
       headers: {
         "User-Agent": UA,
         Accept: "text/html,application/xhtml+xml",
@@ -61,7 +80,7 @@ async function discoverEndpoint(): Promise<string | null> {
 
     for (const path of scriptPaths) {
       try {
-        const jsRes = await fetch(
+        const jsRes = await fetchWithTimeout(
           `${HLTB_HOST}/_next/static/chunks/${path.startsWith("pages/") ? "" : "pages/"}${path}`,
           { headers: { "User-Agent": UA }, cache: "no-store" }
         );
@@ -98,14 +117,27 @@ async function discoverEndpoint(): Promise<string | null> {
 }
 
 export async function getHowLongToBeat(name: string): Promise<HLTBData> {
-  const empty: HLTBData = {
-    mainStory: null,
-    mainExtra: null,
-    completionist: null,
-  };
+  if (breaker.isOpen) return EMPTY;
+  return memoize(
+    "hltb",
+    name.toLowerCase().trim(),
+    // Panne : pas de cache. Jeu sans durée connue : on réessaie demain.
+    (value) =>
+      breaker.isOpen
+        ? 0
+        : value.mainStory == null
+          ? TTL.oneDay
+          : TTL.oneMonth,
+    () => fetchHowLongToBeat(name)
+  );
+}
 
+async function fetchHowLongToBeat(name: string): Promise<HLTBData> {
   const endpoint = await discoverEndpoint();
-  if (!endpoint) return empty;
+  if (!endpoint) {
+    breaker.trip("endpoint de recherche introuvable");
+    return EMPTY;
+  }
 
   const payload = {
     searchType: "games",
@@ -131,7 +163,7 @@ export async function getHowLongToBeat(name: string): Promise<HLTBData> {
   };
 
   try {
-    const res = await fetch(HLTB_HOST + endpoint, {
+    const res = await fetchWithTimeout(HLTB_HOST + endpoint, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -147,12 +179,13 @@ export async function getHowLongToBeat(name: string): Promise<HLTBData> {
       console.warn(`[hltb] search ${res.status} for "${name}"`);
       // Force la redécouverte au prochain appel : peut-être que le hash a changé
       cachedEndpoint = null;
-      return empty;
+      breaker.trip(`HTTP ${res.status}`);
+      return EMPTY;
     }
 
     const data = await res.json();
     const game = data?.data?.[0];
-    if (!game) return empty;
+    if (!game) return EMPTY;
 
     // Les champs HLTB sont en secondes
     const toHours = (s: unknown): number | null => {
@@ -167,6 +200,7 @@ export async function getHowLongToBeat(name: string): Promise<HLTBData> {
     };
   } catch (e) {
     console.error(`[hltb] search failed for "${name}":`, e);
-    return empty;
+    breaker.trip("erreur réseau");
+    return EMPTY;
   }
 }
